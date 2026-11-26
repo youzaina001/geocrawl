@@ -64,7 +64,7 @@ tracked in [GitHub Issues](https://github.com/youzaina001/geocrawl/issues).
 | `explorer/` | Zero-build static comparison explorer (HTML, CSS, ES modules) |
 | `fixtures/` | Bundled archive samples and manifests |
 | `tests/` | Python, Node (`node --test`) and Chrome browser checks |
-| `GLOSSARY.md`, `docs/adr/` | Domain terms and design decisions |
+| [`GLOSSARY.md`](GLOSSARY.md), [`docs/adr/`](docs/adr/README.md) | Domain terms and architecture decision index |
 | `archive/` | Earlier projects, kept for the record and not supported |
 
 This repository began as a satellite NDVI pipeline. That example now lives in
