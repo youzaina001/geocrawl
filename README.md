@@ -1,17 +1,10 @@
 # geocrawl
 
-**How much new prose does a later web crawl add to a training corpus?**
+**How much new text did a second crawl actually add?** [Explore the comparison](https://youzaina.fr/projects/geocrawl/) or [see how the pipeline works](https://youzaina.fr/#run-geopipeline).
 
-When an AI training corpus is refreshed with a newer crawl of the same site,
-much of what comes back is text the corpus already has. geocrawl compares two
-archived samples of one documentation site and counts the
-[new prose](GLOSSARY.md#crawl-freshness) in the later one: wording that appears
-on no page of the earlier crawl, even when a page moved to a new URL.
+I compared 13 pages of Cloudflare’s AI Crawl Control documentation in the October 2025 and April 2026 web archives. The later crawl added **1,694 words** after deduplication. Start with the changelog, which has **1,222** new words, and open the two dated captures.
 
-The first comparison uses October 2025 and April 2026 archive captures of
-Cloudflare's AI Crawl Control documentation, covering the 13 documented pages
-archived in both windows. Everything runs offline from bundled fixtures, with
-no cloud account or credentials.
+The [metric](GLOSSARY.md#crawl-freshness) counts words in new passages. It uses runs of three words to recognize text even when it moves between pages. It counts repeated new text once across pages, so the page counts need not add up to the total. The bundled comparison runs offline without credentials.
 
 ## Try it
 
@@ -46,7 +39,7 @@ Google Chrome are installed to verify the explorer end-to-end.
 4. **Build, promote and publish.** `geocrawl build` writes a candidate and never
    publishes. `geocrawl promote <run> --publish-dir <site> --yes` bundles
    `explorer/` with `comparison.json` under `<site>/releases/<commit>/` and
-   publishes `<site>/` atomically
+   replaces each active file in turn, ending with `comparison.json`
    ([ADR 0017](docs/adr/0017-serve-precomputed-comparisons.md),
    [ADR 0023](docs/adr/0023-static-explorer-and-release-bundle.md)). For
    Cloudflare Pages, copy the active files in `<site>/` excluding `releases/`

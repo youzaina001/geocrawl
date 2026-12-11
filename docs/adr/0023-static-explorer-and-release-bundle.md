@@ -13,11 +13,11 @@ At runtime, `app.js` fetches `./comparison.json` with `cache: "no-store"`, valid
 
 ## Unified release bundle and rollback
 
-`geocrawl promote <run> --publish-dir <site> [--explorer-dir <dir>] [--yes]` writes the explorer bundle and `comparison.json` into `<site>/releases/<commit>/` first, then swaps both atomically into `<site>/`:
+`geocrawl promote <run> --publish-dir <site> [--explorer-dir <dir>] [--yes]` writes the explorer bundle and `comparison.json` into `<site>/releases/<commit>/` first. It replaces each active file atomically, finishing with `comparison.json`. A reader during promotion can see files from different releases. A single atomic switch for the whole directory would require a separate deployment mechanism.
 
 1. Each release directory records managed relative explorer file paths inside a hidden `.bundle-manifest.json`, keeping `<site>/` root free of bundle metadata. Symlinks, special files, missing or empty `index.html`, and reserved root names (`comparison.json`, `run-summary.json`, `releases`) are rejected before any published file is touched.
 2. Re-promoting the same commit verifies byte-for-byte equality across `comparison.json` and every file in the release bundle, aborting on any mismatch.
-3. Rolling back by promoting `<site>/releases/<old-commit>` defaults `--explorer-dir` to that release directory, restoring the matching interface and `comparison.json` together. If updating `comparison.json` fails, modified active files are restored; obsolete managed files from the prior release are removed only after `comparison.json` swaps successfully, leaving unmanaged files (such as `robots.txt`) untouched.
+3. Rolling back by promoting `<site>/releases/<old-commit>` defaults `--explorer-dir` to that release directory, restoring the matching interface and `comparison.json` together. If an active file write fails, promotion attempts to restore the files already replaced and reports any restoration failure. It removes obsolete managed files only after replacing `comparison.json`, leaving unmanaged files such as `robots.txt` untouched.
 
 ## Verification split
 

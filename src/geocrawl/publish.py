@@ -1,5 +1,5 @@
 # Crawl candidate builder and publisher
-"""Build candidate runs stamped with a clean commit, then promote one atomically (ADR 0017, ADR 0019)."""
+"""Build candidate runs stamped with a clean commit, then promote a release file by file (ADR 0017, ADR 0019)."""
 
 from __future__ import annotations
 
@@ -883,11 +883,11 @@ def promote(
     confirm: bool,
     explorer_dir: Path | None = None,
 ) -> Promotion:
-    """Show candidate and current figures side by side; with confirm, publish atomically.
+    """Compare the candidate to the active release and publish only on confirmation.
 
-    The candidate and its explorer bundle are kept under publish_dir/releases/<commit>/ first, so
-    promoting a release folder is a rollback of both UI and data. Any failure leaves the published
-    comparison and explorer assets untouched.
+    Keep the bundle in publish_dir/releases/<commit>/ for rollback. Replace active files
+    individually, ending with comparison.json. On a write error, attempt to restore the
+    files already replaced. Readers can see a mix of releases during promotion.
     """
     source = run_dir / COMPARISON_FILE
     if source.is_symlink():
