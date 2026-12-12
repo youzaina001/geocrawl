@@ -411,6 +411,48 @@ test("buildReproduceInfo formats GitHub links and guards unsafe sample_id values
   );
 });
 
+test("explorer renders Cloudflare page counts on older markup without the word balance note", async (t) => {
+  const comparison = makeCloudflareComparison({
+    summary: { compared_pages: 13, excluded_pages: 0, distinct_new_words: 1694 },
+  });
+  const [page] = comparison.pages;
+  const pageWords = [13, 1222, 261, 49, 0, 36, 0, 46, 0, 0, 19, 0, 51];
+  comparison.pages = pageWords.map((new_words, index) => ({
+    ...page,
+    url: `${page.url}${index}/`,
+    new_words,
+  }));
+
+  const createElement = () => ({
+    textContent: "",
+    value: "",
+    addEventListener() {},
+    append() {},
+    appendChild() {},
+    replaceChildren() {},
+    setAttribute() {},
+  });
+  const html = fs.readFileSync(new URL("../explorer/index.html", import.meta.url), "utf8");
+  const elements = new Map(
+    [...html.matchAll(/\bdata-[\w-]+/g)].map(([name]) => [`[${name}]`, createElement()]),
+  );
+  elements.delete("[data-word-balance]");
+  globalThis.document = {
+    querySelector: (selector) => elements.get(selector) ?? null,
+    querySelectorAll: () => [],
+    createElement,
+    createTextNode: (textContent) => ({ textContent }),
+  };
+  t.after(() => { delete globalThis.document; });
+  t.mock.method(globalThis, "fetch", async () => ({ ok: true, json: async () => comparison }));
+
+  await import("../explorer/app.js");
+  await new Promise(setImmediate);
+  assert.equal(elements.get("[data-error-message]").textContent, "");
+  assert.equal(elements.get("[data-compared-count]").textContent, "13");
+  assert.equal(elements.get("[data-excluded-count]").textContent, "0");
+});
+
 test("explorer loads an empty host theme stylesheet after its own styles", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const explorerDir = path.join(repoRoot, "explorer");
@@ -455,6 +497,7 @@ test("static explorer assets are self-contained, free of innerHTML, and expose r
 
   for (const attr of [
     "data-summary-words",
+    "data-word-balance",
     "data-window-range",
     "data-compared-count",
     "data-excluded-count",
