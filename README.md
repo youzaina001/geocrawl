@@ -4,7 +4,11 @@
 
 I compared 13 pages of Cloudflare’s AI Crawl Control documentation in the October 2025 and April 2026 web archives. The later crawl added **1,694 words** after deduplication. Start with the changelog, which has **1,222** new words, and open the two dated captures.
 
-The [metric](GLOSSARY.md#crawl-freshness) counts words in new passages. It uses runs of three words to recognize text even when it moves between pages. It counts repeated new text once across pages, so the page counts need not add up to the total. The bundled comparison runs offline without credentials.
+## Why 1,697 becomes 1,694
+
+The page counts add up to **1,697**. The changelog and the guide to managing AI crawlers share a new passage of three words. Each page counts those words. DuckDB counts the passage once across the crawl, giving **1,694**. The [metric](GLOSSARY.md#crawl-freshness) also checks the entire earlier archive for moved text.
+
+After installation, run `uv run --extra dev pytest -q tests/test_crawl_pipeline.py::test_cloudflare_repeated_passage`. This [offline test](tests/test_crawl_pipeline.py) checks the source URLs and the counts using the bundled HTML. No credentials or live crawl are needed.
 
 ## Try it
 

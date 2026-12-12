@@ -233,6 +233,7 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
         return {
           errorHidden: Boolean(errorBanner?.hidden),
           samplePill: document.querySelector("[data-sample-id]")?.textContent?.trim() ?? "",
+          wordBalance: document.querySelector("[data-word-balance]")?.textContent?.trim() ?? "",
           summaryWords: document.querySelector("[data-summary-words]")?.textContent?.trim() ?? "",
           windowRange: document.querySelector("[data-window-range]")?.textContent?.trim() ?? "",
           comparedCount: document.querySelector("[data-compared-count]")?.textContent?.trim() ?? "",
@@ -486,6 +487,7 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
 
     if (strictCloudflareDemo) {
       assert.equal(comparison.sample_id, "cloudflare-ai-crawl-control");
+      assert.equal(firstScreen.wordBalance, "1,697 words across pages, minus 3 from repeated passages.");
       assert.equal(firstScreen.summaryWords.replace(/,/g, ""), "1694");
       assert.equal(comparison.earlier_window, "2025-10");
       assert.equal(comparison.later_window, "2026-04");

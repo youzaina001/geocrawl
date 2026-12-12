@@ -35,3 +35,8 @@ def test_readme_make_targets_exist() -> None:
     code = "\n".join(re.findall(r"```[a-z]*\n(.*?)```", README, flags=re.DOTALL) + re.findall(r"`([^`\n]+)`", README))
     for target in re.findall(r"\bmake ([a-z][\w-]*)", code):
         assert target in targets, target
+
+
+def test_readme_explains_the_difference_between_page_and_crawl_counts() -> None:
+    assert "1,697" in README and "1,694" in README
+    assert "test_cloudflare_repeated_passage" in README

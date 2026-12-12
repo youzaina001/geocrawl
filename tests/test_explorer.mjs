@@ -455,6 +455,7 @@ test("static explorer assets are self-contained, free of innerHTML, and expose r
 
   for (const attr of [
     "data-summary-words",
+    "data-word-balance",
     "data-window-range",
     "data-compared-count",
     "data-excluded-count",

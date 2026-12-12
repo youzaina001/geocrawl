@@ -92,6 +92,12 @@ function renderSummary(comparison) {
   getRequiredElement("[data-summary-words]").textContent = formatInteger(
     comparison.summary.distinct_new_words,
   );
+  const pageTotal = comparison.pages.reduce((total, page) => total + (page.new_words ?? 0), 0);
+  const repeats = pageTotal - comparison.summary.distinct_new_words;
+  if (Number.isSafeInteger(pageTotal) && repeats > 0) {
+    getRequiredElement("[data-word-balance]").textContent =
+      `${formatInteger(pageTotal)} words across pages, minus ${formatInteger(repeats)} from repeated passages.`;
+  }
   getRequiredElement("[data-compared-count]").textContent = formatInteger(
     comparison.summary.compared_pages,
   );
