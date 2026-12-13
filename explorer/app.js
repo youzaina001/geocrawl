@@ -236,7 +236,7 @@ function showError(title, message) {
 const VALID_SORT_VALUES = new Set(["new_words_desc", "new_words_asc", "url_asc"]);
 
 // One row per page stalls the tab on a very large comparison, so list at most
-// this many matching pages. URL search narrows the list to reach the rest.
+// this many matching pages. URL substring search narrows the matching list.
 const MAX_LISTED_PAGES = 500;
 
 function mountExplorer(comparison) {
