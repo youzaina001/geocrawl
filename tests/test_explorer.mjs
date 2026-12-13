@@ -411,6 +411,79 @@ test("buildReproduceInfo formats GitHub links and guards unsafe sample_id values
   );
 });
 
+let explorerMountCount = 0;
+
+// Run explorer/app.js against a minimal fake DOM built from the data-* hooks in
+// index.html. Each call imports a fresh copy of app.js so init() runs again.
+async function mountExplorerWithFakeDom(t, comparison, { omit = [] } = {}) {
+  const pageRows = [];
+  const createElement = () => {
+    const element = {
+      textContent: "",
+      value: "",
+      listeners: {},
+      children: [],
+      replacedWith: [],
+      addEventListener(type, listener) {
+        element.listeners[type] = listener;
+      },
+      append() {},
+      appendChild(child) {
+        element.children.push(child);
+      },
+      replaceChildren(...nodes) {
+        element.replacedWith = nodes;
+      },
+      setAttribute(name) {
+        if (name === "data-page-row") {
+          pageRows.push(element);
+        }
+      },
+    };
+    return element;
+  };
+  const html = fs.readFileSync(new URL("../explorer/index.html", import.meta.url), "utf8");
+  const elements = new Map(
+    [...html.matchAll(/\bdata-[\w-]+/g)].map(([name]) => [`[${name}]`, createElement()]),
+  );
+  for (const selector of omit) {
+    elements.delete(selector);
+  }
+  globalThis.document = {
+    querySelector: (selector) => elements.get(selector) ?? null,
+    querySelectorAll: () => [],
+    createElement,
+    createDocumentFragment: () => Object.assign(createElement(), { isFragment: true }),
+    createTextNode: (textContent) => ({ textContent }),
+  };
+  t.after(() => { delete globalThis.document; });
+  t.mock.method(globalThis, "fetch", async () => ({ ok: true, json: async () => comparison }));
+
+  explorerMountCount += 1;
+  await import(new URL(`../explorer/app.js?mount=${explorerMountCount}`, import.meta.url));
+  await new Promise(setImmediate);
+  return { elements, pageRows };
+}
+
+function makeLargeComparison(pageCount) {
+  const pages = [];
+  for (let i = 0; i < pageCount; i += 1) {
+    pages.push({
+      url: `https://example.invalid/large/page-${i}/`,
+      status: "compared",
+      new_words: (i % 50) + 1,
+      earlier_capture_url: null,
+      later_capture_url: null,
+    });
+  }
+  return makeCloudflareComparison({
+    archive_host: null,
+    attribution: null,
+    summary: { compared_pages: pageCount, excluded_pages: 0, distinct_new_words: 50 },
+    pages,
+  });
+}
+
 test("explorer renders Cloudflare page counts on older markup without the word balance note", async (t) => {
   const comparison = makeCloudflareComparison({
     summary: { compared_pages: 13, excluded_pages: 0, distinct_new_words: 1694 },
@@ -423,34 +496,33 @@ test("explorer renders Cloudflare page counts on older markup without the word b
     new_words,
   }));
 
-  const createElement = () => ({
-    textContent: "",
-    value: "",
-    addEventListener() {},
-    append() {},
-    appendChild() {},
-    replaceChildren() {},
-    setAttribute() {},
-  });
-  const html = fs.readFileSync(new URL("../explorer/index.html", import.meta.url), "utf8");
-  const elements = new Map(
-    [...html.matchAll(/\bdata-[\w-]+/g)].map(([name]) => [`[${name}]`, createElement()]),
-  );
-  elements.delete("[data-word-balance]");
-  globalThis.document = {
-    querySelector: (selector) => elements.get(selector) ?? null,
-    querySelectorAll: () => [],
-    createElement,
-    createTextNode: (textContent) => ({ textContent }),
-  };
-  t.after(() => { delete globalThis.document; });
-  t.mock.method(globalThis, "fetch", async () => ({ ok: true, json: async () => comparison }));
-
-  await import("../explorer/app.js");
-  await new Promise(setImmediate);
+  const { elements } = await mountExplorerWithFakeDom(t, comparison, { omit: ["[data-word-balance]"] });
   assert.equal(elements.get("[data-error-message]").textContent, "");
   assert.equal(elements.get("[data-compared-count]").textContent, "13");
   assert.equal(elements.get("[data-excluded-count]").textContent, "0");
+});
+
+test("explorer lists at most 500 pages of a large comparison and finds the rest by URL search", async (t) => {
+  const { elements, pageRows } = await mountExplorerWithFakeDom(t, makeLargeComparison(150_000));
+
+  assert.equal(elements.get("[data-error-message]").textContent, "");
+  assert.equal(pageRows.length, 500);
+  assert.equal(
+    elements.get("[data-match-count]").textContent,
+    "Showing the first 500 of 150,000 matching pages (150,000 in total). Search by URL to narrow the list.",
+  );
+  // The rows go into the list as one DocumentFragment, never as one argument per row.
+  const inserted = elements.get("[data-page-list]").replacedWith;
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0].isFragment, true);
+  assert.equal(inserted[0].children.length, 500);
+
+  // page-149950 has the lowest word count, so it sits far outside the first 500 rows.
+  pageRows.length = 0;
+  elements.get("[data-url-filter]").listeners.input({ target: { value: "page-149950/" } });
+  assert.equal(pageRows.length, 1);
+  assert.equal(elements.get("[data-match-count]").textContent, "Showing 1 of 150,000 pages");
+  assert.equal(elements.get("[data-error-message]").textContent, "");
 });
 
 test("explorer loads an empty host theme stylesheet after its own styles", () => {
