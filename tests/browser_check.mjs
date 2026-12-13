@@ -399,10 +399,12 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
 
     // Verify status filter buttons dynamically against comparison.pages.
     for (const statusFilter of ["comparison_incomplete", "compared", "all"]) {
-      const expectedCount =
-        statusFilter === "all"
-          ? comparison.pages.length
-          : comparison.pages.filter((p) => p.status === statusFilter).length;
+      const expectedPages = filterAndSortPages(comparison.pages, {
+        statusFilter,
+        sortBy: "new_words_desc",
+      });
+      const expectedCount = expectedPages.length;
+      const expectedUrls = expectedPages.slice(0, MAX_LISTED_PAGES).map((p) => p.url);
       const statusState = await cdp.evaluate(
         sessionId,
         `(() => {
@@ -410,6 +412,9 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
           return {
             pressed: document.querySelector('[data-status-filter="${statusFilter}"]').getAttribute("aria-pressed"),
             rows: document.querySelectorAll("[data-page-row]").length,
+            urls: Array.from(document.querySelectorAll("[data-page-row] .page-row-url")).map((el) =>
+              el.textContent.trim(),
+            ),
             matchCount: document.querySelector("[data-match-count]")?.textContent?.trim() ?? "",
             emptyHidden: document.querySelector("[data-empty-list]")?.hidden,
             detailText: document.querySelector("[data-detail-body]")?.textContent?.trim() ?? "",
@@ -417,7 +422,8 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
         })()`,
       );
       assert.equal(statusState.pressed, "true");
-      assert.equal(statusState.rows, Math.min(expectedCount, MAX_LISTED_PAGES));
+      assert.equal(statusState.rows, expectedUrls.length);
+      assert.deepEqual(statusState.urls, expectedUrls);
       assert.equal(
         statusState.matchCount,
         formatExpectedMatchCount(expectedCount, comparison.pages.length),
@@ -465,6 +471,7 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
         input.dispatchEvent(new Event("input", { bubbles: true }));
         const emptyEl = document.querySelector("[data-empty-list]");
         return {
+          rows: document.querySelectorAll("[data-page-row]").length,
           matchCount: document.querySelector("[data-match-count]")?.textContent?.trim() ?? "",
           emptyHidden: emptyEl?.hidden,
           emptyText: emptyEl?.textContent?.trim() ?? "",
@@ -472,6 +479,7 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
         };
       })()`,
     );
+    assert.equal(emptySearchState.rows, 0);
     assert.equal(
       emptySearchState.matchCount,
       `Showing 0 of ${NUMBER_FORMAT.format(comparison.pages.length)} pages`,
@@ -818,13 +826,22 @@ async function verifyTamperedAndEdgeCaseFixtures(cdp, sessionId, tmpRoot, shutdo
 }
 
 async function verifyBoundedPromotedSite(cdp, sessionId, tmpRoot, shutdown) {
-  const comparedCount = 501;
+  const pageMatchCount = 501;
+  const comparedCount = pageMatchCount + 1;
   const incompleteCount = 2;
   const boundedSiteDir = path.join(tmpRoot, "bounded-promoted-site");
   copyExplorerAssets(path.join(REPO_ROOT, "explorer"), boundedSiteDir);
 
-  const pages = [];
-  for (let i = 0; i < comparedCount; i += 1) {
+  const pages = [
+    {
+      url: "https://example.invalid/promoted/featured-0/",
+      status: "compared",
+      new_words: 51,
+      earlier_capture_url: null,
+      later_capture_url: null,
+    },
+  ];
+  for (let i = 0; i < pageMatchCount; i += 1) {
     pages.push({
       url: `https://example.invalid/promoted/page-${i}/`,
       status: "compared",
@@ -855,7 +872,7 @@ async function verifyBoundedPromotedSite(cdp, sessionId, tmpRoot, shutdown) {
     summary: {
       compared_pages: comparedCount,
       excluded_pages: incompleteCount,
-      distinct_new_words: 50,
+      distinct_new_words: 51,
     },
     pages,
   };
@@ -873,22 +890,35 @@ async function verifyBoundedPromotedSite(cdp, sessionId, tmpRoot, shutdown) {
     await verifyPromotedSite(cdp, sessionId, serverHandle.baseUrl, boundedComparison, {
       strictCloudflareDemo: false,
     });
+    const cappedQuery = "promoted/page-";
+    const expectedCappedMatches = filterAndSortPages(pages, {
+      query: cappedQuery,
+      sortBy: "new_words_desc",
+    });
+    assert.equal(expectedCappedMatches.length, pageMatchCount);
     const cappedSearch = await cdp.evaluate(
       sessionId,
       `(() => {
         const input = document.querySelector("[data-url-filter]");
-        input.value = "promoted/";
+        input.value = ${JSON.stringify(cappedQuery)};
         input.dispatchEvent(new Event("input", { bubbles: true }));
         return {
           rows: document.querySelectorAll("[data-page-row]").length,
           matchCount: document.querySelector("[data-match-count]")?.textContent?.trim() ?? "",
+          urls: Array.from(document.querySelectorAll("[data-page-row] .page-row-url")).map((el) =>
+            el.textContent.trim(),
+          ),
         };
       })()`,
     );
     assert.equal(cappedSearch.rows, MAX_LISTED_PAGES);
     assert.equal(
       cappedSearch.matchCount,
-      formatExpectedMatchCount(pages.length, pages.length),
+      formatExpectedMatchCount(expectedCappedMatches.length, pages.length),
+    );
+    assert.deepEqual(
+      cappedSearch.urls,
+      expectedCappedMatches.slice(0, MAX_LISTED_PAGES).map((p) => p.url),
     );
     collector.assertClean("bounded promoted site search");
   } finally {
