@@ -422,12 +422,18 @@ async function mountExplorerWithFakeDom(t, comparison, { omit = [] } = {}) {
       textContent: "",
       value: "",
       listeners: {},
+      children: [],
+      replacedWith: [],
       addEventListener(type, listener) {
         element.listeners[type] = listener;
       },
       append() {},
-      appendChild() {},
-      replaceChildren() {},
+      appendChild(child) {
+        element.children.push(child);
+      },
+      replaceChildren(...nodes) {
+        element.replacedWith = nodes;
+      },
       setAttribute(name) {
         if (name === "data-page-row") {
           pageRows.push(element);
@@ -447,7 +453,7 @@ async function mountExplorerWithFakeDom(t, comparison, { omit = [] } = {}) {
     querySelector: (selector) => elements.get(selector) ?? null,
     querySelectorAll: () => [],
     createElement,
-    createDocumentFragment: createElement,
+    createDocumentFragment: () => Object.assign(createElement(), { isFragment: true }),
     createTextNode: (textContent) => ({ textContent }),
   };
   t.after(() => { delete globalThis.document; });
@@ -505,6 +511,11 @@ test("explorer lists at most 500 pages of a large comparison and finds the rest 
     elements.get("[data-match-count]").textContent,
     "Showing the first 500 of 150,000 matching pages (150,000 in total). Search by URL to narrow the list.",
   );
+  // The rows go into the list as one DocumentFragment, never as one argument per row.
+  const inserted = elements.get("[data-page-list]").replacedWith;
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0].isFragment, true);
+  assert.equal(inserted[0].children.length, 500);
 
   // page-149950 has the lowest word count, so it sits far outside the first 500 rows.
   pageRows.length = 0;
