@@ -235,6 +235,10 @@ function showError(title, message) {
 
 const VALID_SORT_VALUES = new Set(["new_words_desc", "new_words_asc", "url_asc"]);
 
+// One row per page stalls the tab on a very large comparison, so list at most
+// this many matching pages. URL search narrows the list to reach the rest.
+const MAX_LISTED_PAGES = 500;
+
 function mountExplorer(comparison) {
   const urlFilterInput = getRequiredElement("[data-url-filter]");
   const sortSelect = getRequiredElement("[data-sort-select]");
@@ -258,7 +262,7 @@ function mountExplorer(comparison) {
     button.setAttribute("aria-pressed", isDefault ? "true" : "false");
   }
 
-  let currentFiltered = [];
+  let listedPages = [];
   const rowButtonsByUrl = new Map();
 
   function selectPage(url) {
@@ -266,28 +270,34 @@ function mountExplorer(comparison) {
     for (const [rowUrl, button] of rowButtonsByUrl.entries()) {
       button.setAttribute("aria-current", rowUrl === state.selectedUrl ? "true" : "false");
     }
-    const selectedPage = currentFiltered.find((page) => page.url === state.selectedUrl) ?? null;
+    const selectedPage = listedPages.find((page) => page.url === state.selectedUrl) ?? null;
     renderPageDetail(selectedPage, comparison);
   }
 
   function renderPageList() {
-    currentFiltered = filterAndSortPages(comparison.pages, {
+    const matchingPages = filterAndSortPages(comparison.pages, {
       query: state.query,
       statusFilter: state.statusFilter,
       sortBy: state.sortBy,
     });
+    listedPages = matchingPages.slice(0, MAX_LISTED_PAGES);
 
-    if (currentFiltered.length === 0) {
+    if (listedPages.length === 0) {
       state.selectedUrl = null;
-    } else if (!currentFiltered.some((page) => page.url === state.selectedUrl)) {
-      state.selectedUrl = currentFiltered[0].url;
+    } else if (!listedPages.some((page) => page.url === state.selectedUrl)) {
+      state.selectedUrl = listedPages[0].url;
     }
 
     const total = comparison.pages.length;
-    matchCount.textContent = `Showing ${formatInteger(currentFiltered.length)} of ${formatInteger(total)} pages`;
+    matchCount.textContent =
+      listedPages.length < matchingPages.length
+        ? `Showing the first ${formatInteger(listedPages.length)} of ${formatInteger(matchingPages.length)} matching pages ` +
+          `(${formatInteger(total)} in total). Search by URL to narrow the list.`
+        : `Showing ${formatInteger(matchingPages.length)} of ${formatInteger(total)} pages`;
 
     rowButtonsByUrl.clear();
-    const items = currentFiltered.map((page) => {
+    const rows = document.createDocumentFragment();
+    for (const page of listedPages) {
       const li = document.createElement("li");
       li.className = "page-list-item";
 
@@ -312,13 +322,13 @@ function mountExplorer(comparison) {
 
       rowButtonsByUrl.set(page.url, button);
       li.appendChild(button);
-      return li;
-    });
+      rows.appendChild(li);
+    }
 
-    pageList.replaceChildren(...items);
-    emptyListMessage.hidden = currentFiltered.length > 0;
+    pageList.replaceChildren(rows);
+    emptyListMessage.hidden = listedPages.length > 0;
 
-    const selectedPage = currentFiltered.find((page) => page.url === state.selectedUrl) ?? null;
+    const selectedPage = listedPages.find((page) => page.url === state.selectedUrl) ?? null;
     renderPageDetail(selectedPage, comparison);
   }
 

@@ -799,6 +799,111 @@ async function verifyTamperedAndEdgeCaseFixtures(cdp, sessionId, tmpRoot, shutdo
   }
 }
 
+// A comparison this large used to throw "Maximum call stack size exceeded" while
+// listing pages, which hid the whole comparison behind the error banner.
+async function verifyLargeComparisonFixture(cdp, sessionId, tmpRoot, shutdown) {
+  const pageCount = 150_000;
+  const listedRows = 500;
+  const largeSiteDir = path.join(tmpRoot, "large-site");
+  copyExplorerAssets(path.join(REPO_ROOT, "explorer"), largeSiteDir);
+
+  const pages = [];
+  for (let i = 0; i < pageCount; i += 1) {
+    pages.push({
+      url: `https://example.invalid/large/page-${i}/`,
+      status: "compared",
+      new_words: (i % 50) + 1,
+      earlier_capture_url: null,
+      later_capture_url: null,
+    });
+  }
+  const largeComparison = {
+    schema_version: 1,
+    sample_id: "large-fixture",
+    producing_commit: "a".repeat(40),
+    manifest_sha256: "b".repeat(64),
+    earlier_window: "2025-10",
+    later_window: "2026-04",
+    archive_host: null,
+    attribution: null,
+    summary: { compared_pages: pageCount, excluded_pages: 0, distinct_new_words: 50 },
+    pages,
+  };
+  fs.writeFileSync(path.join(largeSiteDir, "comparison.json"), JSON.stringify(largeComparison), "utf8");
+
+  const serverHandle = await startStaticServer(largeSiteDir);
+  shutdown.add(() => serverHandle.close());
+  const collector = attachErrorCollectors(cdp, sessionId);
+  const readState = `(() => ({
+    bannerHidden: document.querySelector("[data-error-banner]").hidden,
+    errorMessage: document.querySelector("[data-error-message]").textContent.trim(),
+    pagesHidden: document.querySelector("[data-pages-shell]").hidden,
+    rows: document.querySelectorAll("[data-page-row]").length,
+    currentRows: Array.from(document.querySelectorAll('[data-page-row][aria-current="true"]')).map((row) =>
+      row.querySelector(".page-row-url").textContent,
+    ),
+    firstRowUrl: document.querySelector("[data-page-row] .page-row-url")?.textContent ?? null,
+    matchCount: document.querySelector("[data-match-count]").textContent.trim(),
+    detailUrl: document.querySelector("[data-page-detail] .detail-url")?.textContent?.trim() ?? null,
+  }))()`;
+  try {
+    await cdp.setViewport(sessionId, VIEWPORTS[0]);
+    await cdp.navigate(sessionId, `${serverHandle.baseUrl}/`, 60000);
+    await cdp.waitUntil(
+      sessionId,
+      '!document.querySelector("[data-error-banner]").hidden || document.querySelectorAll("[data-page-row]").length > 0',
+      "large comparison rendering or error banner",
+      60000,
+    );
+
+    const loaded = await cdp.evaluate(sessionId, readState);
+    assert.equal(loaded.bannerHidden, true, `Large comparison showed an error: ${loaded.errorMessage}`);
+    assert.equal(loaded.pagesHidden, false);
+    assert.equal(loaded.rows, listedRows, "Large comparison must list a bounded number of rows");
+    assert.equal(
+      loaded.matchCount,
+      `Showing the first ${NUMBER_FORMAT.format(listedRows)} of ${NUMBER_FORMAT.format(pageCount)} matching pages ` +
+        `(${NUMBER_FORMAT.format(pageCount)} in total). Search by URL to narrow the list.`,
+    );
+    assert.deepEqual(loaded.currentRows, [loaded.firstRowUrl], "The first listed row is the selected page");
+    assert.equal(loaded.detailUrl, loaded.firstRowUrl);
+
+    // page-149950 has the lowest word count, so it sits far outside the first 500 rows.
+    const hiddenUrl = "https://example.invalid/large/page-149950/";
+    const searched = await cdp.evaluate(
+      sessionId,
+      `(() => {
+        const input = document.querySelector("[data-url-filter]");
+        input.value = "page-149950/";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        return ${readState};
+      })()`,
+    );
+    assert.equal(searched.rows, 1);
+    assert.equal(searched.firstRowUrl, hiddenUrl);
+    assert.equal(searched.detailUrl, hiddenUrl);
+    assert.equal(searched.matchCount, `Showing 1 of ${NUMBER_FORMAT.format(pageCount)} pages`);
+
+    const cleared = await cdp.evaluate(
+      sessionId,
+      `(() => {
+        const input = document.querySelector("[data-url-filter]");
+        input.value = "";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        return ${readState};
+      })()`,
+    );
+    assert.equal(cleared.rows, listedRows);
+    assert.equal(cleared.bannerHidden, true);
+    assert.deepEqual(cleared.currentRows, [cleared.firstRowUrl], "Selection returns to a listed row");
+    assert.equal(cleared.detailUrl, cleared.firstRowUrl);
+    collector.assertClean("large comparison fixture check");
+  } finally {
+    collector.dispose();
+    await serverHandle.close();
+  }
+}
+
 async function main() {
   const { siteDir: providedSiteDir } = parseArgs(process.argv.slice(2));
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "geocrawl-browser-"));
@@ -845,9 +950,10 @@ async function main() {
     });
     await verifyStaticServerSecurity(tmpRoot, shutdown);
     await verifyTamperedAndEdgeCaseFixtures(cdp, sessionId, tmpRoot, shutdown);
+    await verifyLargeComparisonFixture(cdp, sessionId, tmpRoot, shutdown);
 
     console.log(
-      `Browser checks passed (${VIEWPORTS.map((v) => `${v.width}x${v.height}`).join(", ")}; promoted + security + tampered + 404).`,
+      `Browser checks passed (${VIEWPORTS.map((v) => `${v.width}x${v.height}`).join(", ")}; promoted + security + tampered + 404 + large).`,
     );
   } finally {
     unregisterSignals();
