@@ -1,0 +1,76 @@
+# Follow links on one controlled site
+
+The [single seed command](0024-controlled-seed.md) still stops after one
+page by default. With `--follow-links`, the operator can trace which links
+led to a request, which were skipped and where the budget ran out.
+
+## Try a cycle
+
+From the project root on Linux or macOS, serve the example locally.
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures/controlled-site
+```
+
+In another terminal at the project root, run the following.
+
+```sh
+origin=http://127.0.0.1:8765
+uv run geocrawl crawl "$origin/index.html" --allow-origin "$origin" --follow-links --max-requests 6
+```
+
+Expect three requests in order, for `/robots.txt`, `/index.html` and
+`/next.html`. The policy denies `/private.html`. The return link to the seed
+is a duplicate. The queue empties with three discoveries. Try
+`--max-requests 2` to leave the next page pending, or `--max-discoveries 1`
+to stop at the second link. Stop the server with Ctrl+C.
+
+## Decisions and limits
+
+Only the approved literal HTTP origin on 127.0.0.1 is eligible. GeoCrawl
+fetches one fresh policy for this run. Every page, redirect target and
+retry must pass the same origin and policy rules. Policy redirects stop
+the run. No other site receives a policy lookup.
+
+The crawler reads anchors from complete `text/html` pages as UTF-8.
+It resolves relative references using the page URL and a preceding HTML
+base if supplied. It drops fragments, keeps queries and compares the
+resulting encoded URLs exactly. Each observation keeps its parent and
+timestamp. The first eligible discovery enters the queue. Later references
+to that URL remain visible as duplicates. Pages run in discovery order.
+
+| Option | Default | Limit with traversal enabled |
+| --- | --- | --- |
+| `--max-requests` | 2 | 1 to 10,000 reservations, including policy, retries and redirects |
+| `--max-discoveries` | 1,000 | 0 to 10,000 observations, including redirects, repeats and skips |
+| `--max-redirects` | 5 | 0 to 20 hops per chain for 301, 302, 303, 307 and 308 |
+| `--max-retries` | 0 | 0 to 5 extra attempts per page after connection errors, incomplete bodies or HTTP 500, 502, 503 and 504 |
+| `--max-bytes` | 1 MiB | 1 byte to 16 MiB per page. Policy has a separate 512 KiB limit |
+| `--timeout` | 5 seconds | Above zero through 300 seconds for the run |
+
+Retries go first and retain the redirect depth. Each request after the
+policy waits at least 100 ms or the longer site delay. A single deadline
+covers waiting, network activity, policy evaluation and link discovery.
+Saving results may finish later.
+
+## Inspect the private record
+
+Open `data/crawls/<run_id>/crawl.duckdb` using the printed run ID.
+Keep it private. Even a skipped URL can include sensitive information.
+The crawler discards response bodies.
+
+```sql
+SELECT stop_reason, discovery_count, discovery_truncated, remaining_count FROM run;
+SELECT parent, target, discovered_at::VARCHAR, kind, decision FROM discoveries ORDER BY number;
+SELECT url, retry, wait_seconds, outcome, http_status FROM attempts ORDER BY number;
+SELECT url, retry, redirects FROM pending ORDER BY number;
+```
+
+`queue_empty` means all queued work finished, including failures.
+`request_limit` and `time_limit` stop new requests. `discovery_limit`
+stops the run at the first observation beyond the cap. The
+`discovery_truncated` flag also covers a deadline interrupting enumeration.
+The pending list contains only known unfinished requests. Unseen links
+are never counted as queued. A skip has a decision and no HTTP result.
+An expired reservation remains spent as `not_dispatched`. The pending
+list describes a finished run and does not implement restart.

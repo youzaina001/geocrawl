@@ -1,102 +1,156 @@
-"""One operator approved HTTP seed on a controlled loopback site."""
+"""Bounded HTTP collection on an approved loopback site."""
 
+import json
 import re
 import signal
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from types import FrameType
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import duckdb
 from protego import Protego
 
+from geocrawl.fetch import AGENT, DeadlineExpired, Response, crawl_alarm, fetch
+from geocrawl.frontier import Discovery, Frontier, Request, Traversal
 from geocrawl.publish import resolve_commit
 
-AGENT = "GeoCrawl"
 POLICY_BYTES = 512 * 1024
 HOST_DELAY = 0.1
 
 
-class _DeadlineExpired(BaseException):
-    """Escape parsers that catch Exception to ignore malformed directives."""
-
-
-def _deadline_elapsed(signum: int, frame: FrameType | None) -> None:
-    raise _DeadlineExpired
-
-
-@contextmanager
-def _crawl_alarm(deadline: float) -> Iterator[float | None]:
-    """Bound slow streams and policy evaluation without interrupting database writes."""
-    previous = signal.signal(signal.SIGALRM, _deadline_elapsed)
-    try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            yield None
-            return
-        signal.setitimer(signal.ITIMER_REAL, remaining)
-        yield remaining
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-
-
-def _fetch(
-    port: int, target: str, limit: int, timeout: float
-) -> tuple[int | None, str, bytes]:
-    """Use a direct connection, with no ambient proxies or automatic redirects."""
-    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
-    status = None
-    try:
-        connection.request("GET", target, headers={"User-Agent": AGENT})
-        with connection.getresponse() as response:
-            status = response.status
-            if 300 <= status < 400:
-                return status, "redirect", b""
-            if not 200 <= status < 300:
-                return status, "error", b""
-            length = response.length
-            if length is not None and length > limit:
-                return status, "too_large", b""
-            body = response.read(limit + 1)
-            if len(body) > limit:
-                return status, "too_large", b""
-            if length is not None and len(body) != length:
-                return status, "incomplete", b""
-            return status, "complete", body
-    except (TimeoutError, _DeadlineExpired):
-        return status, "timeout", b""
-    except (OSError, HTTPException):
-        return status, "error", b""
-    finally:
-        connection.close()
-
-
-def _policy(
-    status: int | None, outcome: str, body: bytes, seed: str
-) -> tuple[str, float]:
+def _policy(response: Response, seed: str) -> tuple[str, float, Protego | None]:
+    status, outcome, body = response.status, response.outcome, response.body
     if status == 404:
-        return "missing", HOST_DELAY
+        return "missing", HOST_DELAY, None
     if outcome != "complete":
-        return outcome, HOST_DELAY
+        return outcome, HOST_DELAY, None
     if status != 200:
-        return "invalid", HOST_DELAY
+        return "invalid", HOST_DELAY, None
     try:
         rules = body.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return "invalid", HOST_DELAY
+        return "invalid", HOST_DELAY, None
     if not re.search(r"^[ \t]*user-agent[ \t]*:[ \t]*[^#\s]", rules, re.I | re.M):
-        return "invalid", HOST_DELAY
+        return "invalid", HOST_DELAY, None
     policy = Protego.parse(rules)
     delay = max(HOST_DELAY, policy.crawl_delay(AGENT) or 0)
     if delay >= (datetime.max.replace(tzinfo=UTC) - datetime.now(UTC)).total_seconds():
-        return "invalid", HOST_DELAY
-    return ("allowed" if policy.can_fetch(seed, AGENT) else "denied"), delay
+        return "invalid", HOST_DELAY, None
+    return ("allowed" if policy.can_fetch(seed, AGENT) else "denied"), delay, policy
+
+
+def _create_tables(db: duckdb.DuckDBPyConnection) -> None:
+    db.execute("""
+        CREATE TABLE run (
+            run_id VARCHAR, revision VARCHAR, seed VARCHAR, origin VARCHAR,
+            started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, max_requests INTEGER,
+            max_bytes INTEGER, policy_bytes INTEGER, timeout_seconds DOUBLE,
+            host_delay_seconds DOUBLE, policy_status INTEGER,
+            stop_reason VARCHAR, http_status INTEGER, follow_links BOOLEAN, max_redirects INTEGER,
+            max_retries INTEGER, max_discoveries INTEGER, discovery_count INTEGER,
+            discovery_truncated BOOLEAN, remaining_count INTEGER
+        );
+        CREATE TABLE attempts (
+            number INTEGER PRIMARY KEY, kind VARCHAR, reserved_at TIMESTAMPTZ,
+            next_eligible_at TIMESTAMPTZ, http_status INTEGER, outcome VARCHAR, url VARCHAR,
+            retry INTEGER, wait_seconds DOUBLE
+        );
+        CREATE TABLE discoveries (
+            number INTEGER, parent VARCHAR, target VARCHAR, discovered_at TIMESTAMPTZ,
+            kind VARCHAR, decision VARCHAR, redirects INTEGER
+        );
+        CREATE TABLE pending (
+            number INTEGER, url VARCHAR, kind VARCHAR, retry INTEGER, redirects INTEGER
+        )
+    """)
+
+
+def _reserve(
+    db: duckdb.DuckDBPyConnection,
+    request: Request,
+    number: int,
+    delay: float,
+    wait: float,
+) -> None:
+    # Each insert commits before any network activity for this attempt.
+    now = datetime.now(UTC)
+    db.execute(
+        "INSERT INTO attempts VALUES (?, ?, ?, ?, NULL, 'reserved', ?, ?, ?)",
+        [
+            number,
+            request.kind,
+            now,
+            now + timedelta(seconds=delay),
+            request.url,
+            request.retry,
+            wait,
+        ],
+    )
+
+
+def _save_attempt(
+    db: duckdb.DuckDBPyConnection,
+    number: int,
+    status: int | None,
+    outcome: str,
+    delay: float,
+    observations: list[Discovery],
+) -> None:
+    db.execute("BEGIN TRANSACTION")
+    if observations:
+        # Bind a single batch so large pages do not pay per-field conversion costs.
+        db.execute(
+            """INSERT INTO discoveries
+               SELECT value->>0, value->>1, value->>2, value->>3,
+                      value->>4, value->>5, value->>6
+               FROM unnest(?::JSON::JSON[]) AS batch(value)""",
+            [json.dumps(observations, default=str)],
+        )
+    db.execute(
+        """UPDATE attempts SET http_status = ?, outcome = ?,
+           next_eligible_at = now() + ? * INTERVAL 1 SECOND WHERE number = ?""",
+        [status, outcome, delay, number],
+    )
+    db.execute("COMMIT")
+
+
+def _finish_run(
+    db: duckdb.DuckDBPyConnection,
+    frontier: Frontier,
+    reason: str,
+    policy_status: int | None,
+    seed_status: int | None,
+    delay: float,
+) -> str:
+    db.execute("BEGIN TRANSACTION")
+    if frontier.pending:
+        pending = [
+            (i, item.url, item.kind, item.retry, item.redirects)
+            for i, item in enumerate(frontier.pending, 1)
+        ]
+        db.execute(
+            """INSERT INTO pending SELECT value->>0, value->>1, value->>2,
+               value->>3, value->>4 FROM unnest(?::JSON::JSON[]) AS batch(value)""",
+            [json.dumps(pending)],
+        )
+    db.execute(
+        """UPDATE run SET finished_at = now(), stop_reason = ?, policy_status = ?,
+           http_status = ?, host_delay_seconds = ?, discovery_count = ?,
+           discovery_truncated = ?, remaining_count = ?""",
+        [
+            reason,
+            policy_status,
+            seed_status,
+            delay,
+            frontier.count,
+            frontier.truncated,
+            len(frontier.pending),
+        ],
+    )
+    db.execute("COMMIT")
+    return str(db.execute("SELECT to_json(run) FROM run").fetchall()[0][0])
 
 
 def crawl_seed(
@@ -106,7 +160,12 @@ def crawl_seed(
     max_requests: int,
     max_bytes: int,
     timeout: float,
+    traversal: Traversal | None = None,
 ) -> str:
+    follow_links = traversal is not None
+    limits = traversal or Traversal(0, 0, 0)
+    if not 1 <= max_requests <= (10000 if follow_links else 2):
+        raise ValueError("Expected 1 or 2 requests, or up to 10000 with --follow-links")
     port = urlsplit(seed).port
     if (
         not port
@@ -132,22 +191,13 @@ def crawl_seed(
     folder = runs_dir.absolute() / run_id
     folder.mkdir(mode=0o700, parents=True)
     with duckdb.connect(folder / "crawl.duckdb") as db:
-        db.execute("""
-            CREATE TABLE run (
-                run_id VARCHAR, revision VARCHAR, seed VARCHAR, origin VARCHAR,
-                started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, max_requests INTEGER,
-                max_bytes INTEGER, policy_bytes INTEGER, timeout_seconds DOUBLE,
-                host_delay_seconds DOUBLE, policy_status INTEGER,
-                stop_reason VARCHAR, http_status INTEGER
-            );
-            CREATE TABLE attempts (
-                number INTEGER PRIMARY KEY, kind VARCHAR, reserved_at TIMESTAMPTZ,
-                next_eligible_at TIMESTAMPTZ, http_status INTEGER, outcome VARCHAR
-            )
-        """)
+        _create_tables(db)
         deadline = time.monotonic() + timeout
         db.execute(
-            "INSERT INTO run VALUES (?, ?, ?, ?, now(), NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
+            """INSERT INTO run (run_id, revision, seed, origin, started_at, max_requests,
+               max_bytes, policy_bytes, timeout_seconds, host_delay_seconds, follow_links,
+               max_redirects, max_retries, max_discoveries)
+               VALUES (?, ?, ?, ?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 run_id,
                 revision,
@@ -158,58 +208,80 @@ def crawl_seed(
                 POLICY_BYTES,
                 timeout,
                 HOST_DELAY,
+                follow_links,
+                limits.max_redirects,
+                limits.max_retries,
+                limits.max_discoveries,
             ],
         )
         policy_status = seed_status = None
         delay = HOST_DELAY
-        for number, kind, target, limit in (
-            (1, "policy", "/robots.txt", POLICY_BYTES),
-            (2, "seed", seed[len(origin) :], max_bytes),
-        ):
+        frontier = Frontier(origin, seed, limits)
+        policy = None
+        number = 0
+        reason = "queue_empty"
+        while frontier.pending:
+            request = frontier.pending[0]
+            kind = request.kind
+            target = request.url[len(origin) :]
+            limit = POLICY_BYTES if kind == "policy" else max_bytes
+            number += 1
             if number > max_requests:
                 reason = "request_limit"
                 break
-            if kind == "seed":
-                if delay >= deadline - time.monotonic():
+            wait = 0.0
+            if kind != "policy":
+                before = time.monotonic()
+                if delay >= deadline - before:
                     reason = "time_limit"
                     break
                 time.sleep(delay)
+                wait = time.monotonic() - before
             if time.monotonic() >= deadline:
                 reason = "time_limit"
                 break
-            # Each insert commits before any network activity for this attempt.
-            now = datetime.now(UTC)
-            db.execute(
-                "INSERT INTO attempts VALUES (?, ?, ?, ?, NULL, 'reserved')",
-                [number, kind, now, now + timedelta(seconds=delay)],
-            )
+            _reserve(db, request, number, delay, wait)
             status = None
+            outcome = "not_dispatched"
             try:
-                with _crawl_alarm(deadline) as remaining:
-                    if remaining is None:
-                        outcome = "not_dispatched"
-                    else:
-                        status, outcome, body = _fetch(port, target, limit, remaining)
+                with crawl_alarm(deadline) as remaining:
+                    if remaining is not None:
+                        frontier.pending.popleft()
+                        response = fetch(port, target, limit, remaining)
+                        status, outcome = response.status, response.outcome
                         if kind == "policy":
-                            outcome, delay = _policy(status, outcome, body, seed)
-            except _DeadlineExpired:
+                            outcome, delay, policy = _policy(response, seed)
+                        elif follow_links and policy is not None:
+                            frontier.follow(request, response, policy)
+            except DeadlineExpired:
+                if (
+                    kind != "policy"
+                    and follow_links
+                    and outcome in ("complete", "redirect")
+                ):
+                    frontier.truncated = True
                 outcome = "timeout"
             if kind == "policy":
                 policy_status = status
-            else:
+            elif kind == "seed":
                 seed_status = status
-            db.execute(
-                """UPDATE attempts SET http_status = ?, outcome = ?,
-                   next_eligible_at = now() + ? * INTERVAL 1 SECOND WHERE number = ?""",
-                [status, outcome, delay, number],
+            _save_attempt(
+                db, number, status, outcome, delay, frontier.take_discoveries()
             )
-            reason = (
-                "time_limit" if outcome == "not_dispatched" else f"{kind}_{outcome}"
-            )
-            if outcome != "allowed":
+            if outcome == "not_dispatched":
+                reason = "time_limit"
                 break
-        db.execute(
-            "UPDATE run SET finished_at = now(), stop_reason = ?, policy_status = ?, http_status = ?, host_delay_seconds = ?",
-            [reason, policy_status, seed_status, delay],
-        )
-        return str(db.execute("SELECT to_json(run) FROM run").fetchall()[0][0])
+            if kind == "policy" and outcome != "allowed":
+                reason = f"policy_{outcome}"
+                frontier.pending.clear()
+                break
+            if not follow_links and kind == "seed":
+                reason = f"seed_{outcome}"
+                break
+            if outcome == "timeout":
+                reason = "time_limit"
+                break
+            if frontier.truncated:
+                reason = "discovery_limit"
+                break
+        return _finish_run(db, frontier, reason, policy_status, seed_status, delay)

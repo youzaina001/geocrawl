@@ -15,14 +15,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    crawl = sub.add_parser("crawl", help="Fetch one seed on an approved loopback HTTP site")
+    crawl = sub.add_parser("crawl", help="Crawl an approved loopback HTTP site")
     crawl.add_argument("seed")
     crawl.add_argument("--allow-origin", required=True, help="http://127.0.0.1:PORT")
     crawl.add_argument(
-        "--max-requests", type=int, choices=(1, 2), default=2,
+        "--max-requests", type=int, default=2,
         help="Total requests, including robots.txt",
     )
-    crawl.add_argument("--max-bytes", type=int, default=1048576, help="Seed body limit in bytes")
+    crawl.add_argument("--follow-links", action="store_true", help="Follow links on the approved origin")
+    crawl.add_argument("--max-redirects", type=int, help="Redirect hops per chain (default 5)")
+    crawl.add_argument("--max-retries", type=int, help="Retries per page (default 0)")
+    crawl.add_argument("--max-discoveries", type=int, help="Total links and redirect targets (default 1000)")
+    crawl.add_argument("--max-bytes", type=int, default=1048576, help="Body limit per page in bytes")
     crawl.add_argument("--timeout", type=float, default=5, help="Total crawl deadline in seconds")
     crawl.add_argument("--runs-dir", type=Path, default=Path("data/crawls"))
 
@@ -66,11 +70,24 @@ def _run(args: argparse.Namespace) -> int:
             import duckdb
 
             from geocrawl.crawl import crawl_seed
+            from geocrawl.frontier import Traversal
+
+            traversal = None
+            if args.follow_links:
+                traversal = Traversal(
+                    args.max_redirects if args.max_redirects is not None else 5,
+                    args.max_retries or 0,
+                    args.max_discoveries if args.max_discoveries is not None else 1000,
+                )
+            elif any(value is not None for value in (
+                args.max_redirects, args.max_retries, args.max_discoveries,
+            )):
+                raise ValueError("Traversal limits require --follow-links")
 
             try:
                 report = crawl_seed(
                     args.seed, args.allow_origin, args.runs_dir,
-                    args.max_requests, args.max_bytes, args.timeout,
+                    args.max_requests, args.max_bytes, args.timeout, traversal,
                 )
             except duckdb.Error as exc:
                 raise ValueError(f"Cannot save crawl record: {exc}") from exc

@@ -166,6 +166,20 @@ def _walk(root: LexborNode, skip_tags: frozenset[str]) -> Iterator[tuple[str, Le
         pending.extend(("node", child, "") for child in reversed(_children(node)))
 
 
+def page_links(html: str) -> Iterator[tuple[str, str]]:
+    """Yield the declared base and each anchor reference in document order."""
+    root = _parse(html).root
+    base = None
+    if root is not None:
+        for event, node, tag in _walk(root, HIDDEN_TAGS):
+            if event == "start" and tag == "base" and base is None:
+                base = node.attributes.get("href")
+            elif event == "start" and tag == "a":
+                href = node.attributes.get("href")
+                if href is not None:
+                    yield base or "", href
+
+
 def _is_standalone_strong(node: LexborNode, container: LexborNode) -> bool:
     """Return True when every ancestor of ``node`` up to ``container`` is a layout container."""
     current = node.parent

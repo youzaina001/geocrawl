@@ -1,0 +1,142 @@
+"""Single origin queue and the observations that explain it."""
+
+from collections import deque
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import NamedTuple
+from urllib.parse import urljoin
+
+from protego import Protego
+
+from geocrawl.extract import page_links
+from geocrawl.fetch import AGENT, Response
+
+
+@dataclass(frozen=True)
+class Traversal:
+    max_redirects: int
+    max_retries: int
+    max_discoveries: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.max_discoveries <= 10000:
+            raise ValueError("Expected 0 to 10000 discoveries")
+        if not 0 <= self.max_retries <= 5:
+            raise ValueError("Expected 0 to 5 retries")
+        if not 0 <= self.max_redirects <= 20:
+            raise ValueError("Expected 0 to 20 redirect hops")
+
+
+@dataclass(frozen=True)
+class Request:
+    kind: str
+    url: str
+    redirects: int = 0
+    retry: int = 0
+
+
+class Discovery(NamedTuple):
+    number: int
+    parent: str
+    target: str
+    discovered_at: datetime
+    kind: str
+    decision: str
+    redirects: int
+
+
+class Frontier:
+    def __init__(self, origin: str, seed: str, limits: Traversal) -> None:
+        self.origin = origin
+        self.limits = limits
+        self.truncated = False
+        self.pending = deque(
+            [Request("policy", origin + "/robots.txt"), Request("seed", seed)]
+        )
+        self.seen = {seed}
+        self.observations: list[Discovery] = []
+        self.count = 0
+
+    def follow(self, request: Request, response: Response, policy: Protego) -> None:
+        transient = (
+            response.status in (500, 502, 503, 504)
+            or response.outcome == "incomplete"
+            or (response.outcome == "error" and response.status is None)
+        )
+        if transient and request.retry < self.limits.max_retries:
+            if request.url.startswith(self.origin + "/") and policy.can_fetch(
+                request.url, AGENT
+            ):
+                self.pending.appendleft(replace(request, retry=request.retry + 1))
+        elif (
+            response.status in (301, 302, 303, 307, 308)
+            and response.outcome == "redirect"
+        ):
+            self._discover(request, response.location, policy, redirect=True)
+        elif response.is_html:
+            for base, href in page_links(
+                response.body.decode("utf-8", errors="replace")
+            ):
+                self._discover(request, href, policy, base=base)
+                if self.truncated:
+                    break
+
+    def take_discoveries(self) -> list[Discovery]:
+        # Only complete observations survive an alarm during enumeration.
+        batch, self.observations = self.observations, []
+        self.count += len(batch)
+        self.pending.extend(
+            Request("page", item.target, item.redirects)
+            for item in batch
+            if item.decision == "queued"
+        )
+        return batch
+
+    def _discover(
+        self,
+        parent: Request,
+        href: str,
+        policy: Protego,
+        *,
+        redirect: bool = False,
+        base: str = "",
+    ) -> None:
+        number = self.count + len(self.observations) + 1
+        if number > self.limits.max_discoveries:
+            self.truncated = True
+            return
+        hops = parent.redirects + 1 if redirect else 0
+        try:
+            target = urljoin(urljoin(parent.url, base), href).partition("#")[0]
+        except ValueError:
+            target = href
+            decision = "invalid_url"
+        else:
+            if target == self.origin:
+                target += "/"
+            if redirect and not href:
+                decision = "missing_location"
+            elif not target.startswith(self.origin + "/"):
+                decision = "outside_origin"
+            elif (
+                not target.isascii()
+                or not target.isprintable()
+                or " " in target
+                or "\\" in target
+            ):
+                decision = "invalid_url"
+            elif target in self.seen:
+                decision = "duplicate"
+            elif hops > self.limits.max_redirects:
+                decision = "redirect_limit"
+            elif not policy.can_fetch(target, AGENT):
+                decision = "policy_denied"
+            else:
+                decision = "queued"
+                self.seen.add(target)
+        kind = "redirect" if redirect else "link"
+        self.observations.append(
+            Discovery(
+                number, parent.url, target, datetime.now(UTC), kind, decision, hops
+            )
+        )

@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,10 @@ class Site:
     policy: bytes = b"User-agent: *\nAllow: /\n"
     policy_status: int = 200
     page_status: int = 200
+    pages: dict[str, bytes] = field(default_factory=dict)
+    content_types: dict[str, str] = field(default_factory=dict)
+    redirects: dict[str, str] = field(default_factory=dict)
+    failures: dict[str, int] = field(default_factory=dict)
     delay: str = ""
     seed_seen: Event = field(default_factory=Event)
     release: Event = field(default_factory=Event)
@@ -35,6 +40,12 @@ class Site:
 
 @pytest.fixture
 def site() -> Iterator[Site]:
+    with controlled_site() as server:
+        yield server
+
+
+@contextmanager
+def controlled_site() -> Iterator[Site]:
     controlled = Site()
 
     class Handler(BaseHTTPRequestHandler):
@@ -44,14 +55,31 @@ def site() -> Iterator[Site]:
             policy = self.path == "/robots.txt"
             if not policy:
                 controlled.seed_seen.set()
-            body = controlled.policy if policy else b"Hello"
+            body = (
+                controlled.policy
+                if policy
+                else controlled.pages.get(self.path, b"Hello")
+            )
             code = controlled.policy_status if policy else controlled.page_status
+            if self.path in controlled.redirects:
+                code = 302
+            if controlled.failures.get(self.path, 0) > 0:
+                controlled.failures[self.path] -= 1
+                code = 503
             self.send_response(
                 code if self.headers.get("User-Agent") == "GeoCrawl" else 403
             )
             if 300 <= code < 400:
-                self.send_header("Location", "/unexpected")
+                self.send_header(
+                    "Location", controlled.redirects.get(self.path, "/unexpected")
+                )
             self.send_header("Content-Length", str(len(body)))
+            self.send_header(
+                "Content-Type",
+                "text/plain"
+                if policy
+                else controlled.content_types.get(self.path, "text/html"),
+            )
             self.end_headers()
             try:
                 for i in range(0, len(body), 1024):
@@ -73,9 +101,11 @@ def site() -> Iterator[Site]:
             thread.join()
 
 
-def run_command(site: Site, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+def run_command(
+    site: Site, tmp_path: Path, *options: str
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "geocrawl.cli", *crawl(site, tmp_path)],
+        [sys.executable, "-m", "geocrawl.cli", *crawl(site, tmp_path, *options)],
         cwd=REPO,
         text=True,
         capture_output=True,
@@ -126,6 +156,234 @@ def test_blocked_alarm_refuses_crawl_before_traffic(site: Site, tmp_path: Path) 
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     assert result.returncode == 1
     assert "SIGALRM" in result.stderr
+    assert site.paths == []
+    assert not list(tmp_path.iterdir())
+
+
+def test_follow_links_retains_all_parents_and_stops_at_cycles(
+    site: Site, tmp_path: Path
+) -> None:
+    site.pages = {
+        "/seed": b'<a href="left">L</a><a href="right">R</a><a href="left#intro">L</a>',
+        "/left": b'<a href="shared#first">S</a>',
+        "/right": b'<a href="./shared#second">S</a>',
+        "/shared": b'<a href="seed#top">back</a>',
+    }
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "10")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed", "/left", "/right", "/shared"]
+    assert report["stop_reason"] == "queue_empty"
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT parent, target, decision, discovered_at IS NOT NULL FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            (site.origin + parent, site.origin + target, decision, True)
+            for parent, target, decision in [
+                ("/seed", "/left", "queued"),
+                ("/seed", "/right", "queued"),
+                ("/seed", "/left", "duplicate"),
+                ("/left", "/shared", "queued"),
+                ("/right", "/shared", "duplicate"),
+                ("/shared", "/seed", "duplicate"),
+            ]
+        ]
+        assert db.execute("SELECT url FROM attempts ORDER BY number").fetchall() == [
+            (site.origin + path,) for path in site.paths
+        ]
+
+
+def test_links_and_redirects_enforce_origin_policy_and_hop_limit(
+    site: Site, tmp_path: Path
+) -> None:
+    site.policy = b"User-agent: *\nDisallow: /private\n"
+    with controlled_site() as other:
+        site.pages["/seed"] = (
+            f'<a href="{other.origin}/direct">external</a><a href="/private">no</a>'
+            '<a href="/out">out</a><a href="/deny">deny</a><a href="/go">go</a>'
+        ).encode()
+        site.redirects = {
+            "/out": other.origin + "/redirect",
+            "/deny": "/private/hidden",
+            "/go": "next",
+            "/next": "/too-far",
+        }
+        result = run_command(
+            site,
+            tmp_path,
+            "--follow-links",
+            "--max-requests",
+            "12",
+            "--max-redirects",
+            "1",
+        )
+        assert result.returncode == 0, result.stderr
+        assert other.paths == []
+    assert site.paths == ["/robots.txt", "/seed", "/out", "/deny", "/go", "/next"]
+    report = json.loads(result.stdout)
+    assert report["max_redirects"] == 1
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT kind, decision FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            ("link", "outside_origin"),
+            ("link", "policy_denied"),
+            ("link", "queued"),
+            ("link", "queued"),
+            ("link", "queued"),
+            ("redirect", "outside_origin"),
+            ("redirect", "policy_denied"),
+            ("redirect", "queued"),
+            ("redirect", "redirect_limit"),
+        ]
+        assert (
+            db.execute(
+                "SELECT outcome, http_status FROM attempts ORDER BY number"
+            ).fetchall()
+            == [("allowed", 200), ("complete", 200)] + [("redirect", 302)] * 4
+        )
+
+
+@pytest.mark.parametrize(
+    ("cap", "failures", "expected"),
+    [(3, 1, [503]), (8, 2, [503, 503]), (8, 1, [503, 200])],
+)
+def test_retries_spend_requests_and_wait(
+    site: Site, tmp_path: Path, cap: int, failures: int, expected: list[int]
+) -> None:
+    site.pages["/seed"] = b'<a href="/delay">busy</a>'
+    site.failures["/delay"] = failures
+    result = run_command(
+        site,
+        tmp_path,
+        "--follow-links",
+        "--max-requests",
+        str(cap),
+        "--max-retries",
+        "1",
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed"] + ["/delay"] * len(expected)
+    assert all(b - a >= 0.1 for a, b in zip(site.arrivals, site.arrivals[1:]))
+    assert report["stop_reason"] == ("request_limit" if cap == 3 else "queue_empty")
+    assert report["max_retries"] == 1
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT retry, http_status, wait_seconds >= 0.1 FROM attempts WHERE url = ? ORDER BY number",
+            [site.origin + "/delay"],
+        ).fetchall() == [(i, status, True) for i, status in enumerate(expected)]
+
+
+@pytest.mark.parametrize(
+    ("options", "reason", "count", "pending", "paths"),
+    [
+        (["--max-discoveries", "1"], "discovery_limit", 1, ["/a"], []),
+        (["--max-discoveries", "2"], "queue_empty", 2, [], ["/a", "/b"]),
+        (["--max-requests", "3"], "request_limit", 2, ["/b"], ["/a"]),
+        (["--timeout", "0.5"], "time_limit", 2, ["/b"], ["/a"]),
+    ],
+)
+def test_stop_explains_cutoff_and_pending_work(
+    site: Site,
+    tmp_path: Path,
+    options: list[str],
+    reason: str,
+    count: int,
+    pending: list[str],
+    paths: list[str],
+) -> None:
+    site.pages["/seed"] = b'<a href="/a">A</a><a href="/b">B</a>'
+    if reason == "time_limit":
+        site.delay = "/a"
+    result = run_command(
+        site, tmp_path, "--follow-links", "--max-requests", "8", *options
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed", *paths]
+    assert report["stop_reason"] == reason
+    assert report["discovery_count"] == count
+    assert report["discovery_truncated"] == (reason == "discovery_limit")
+    assert report["remaining_count"] == len(pending)
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (count,)
+        assert db.execute("SELECT url FROM pending ORDER BY number").fetchall() == [
+            (site.origin + path,) for path in pending
+        ]
+        assert db.execute(
+            "SELECT stop_reason, remaining_count FROM run"
+        ).fetchone() == (reason, len(pending))
+
+
+def test_external_html_base_cannot_turn_relative_links_into_local_requests(
+    site: Site, tmp_path: Path
+) -> None:
+    with controlled_site() as other:
+        site.pages["/seed"] = (
+            f'<base href="{other.origin}/docs/"><a href="relative">outside</a>'
+            f'<a href="http://[bad">invalid</a><a href="{site.origin}/ok">local</a>'
+        ).encode()
+        result = run_command(site, tmp_path, "--follow-links", "--max-requests", "8")
+        assert result.returncode == 0, result.stderr
+        assert other.paths == []
+        assert site.paths == ["/robots.txt", "/seed", "/ok"]
+        report = json.loads(result.stdout)
+        with duckdb.connect(
+            tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+        ) as db:
+            assert db.execute(
+                "SELECT target, decision FROM discoveries ORDER BY number"
+            ).fetchall() == [
+                (other.origin + "/docs/relative", "outside_origin"),
+                ("http://[bad", "invalid_url"),
+                (site.origin + "/ok", "queued"),
+            ]
+
+
+def test_only_complete_html_produces_links(site: Site, tmp_path: Path) -> None:
+    site.pages = {
+        "/seed": b'<a href="/big">a</a><a href="/plain">b</a>',
+        "/big": b'<a href="/oversize">skip</a>' + b"x" * 64,
+        "/plain": b'<a href="/not-html">skip</a>',
+    }
+    site.content_types["/plain"] = "text/plain"
+    result = run_command(
+        site, tmp_path, "--follow-links", "--max-requests", "8", "--max-bytes", "64"
+    )
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/big", "/plain"]
+    report = json.loads(result.stdout)
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT outcome FROM attempts ORDER BY number"
+        ).fetchall() == [("allowed",), ("complete",), ("too_large",), ("complete",)]
+
+
+def test_traversal_requires_explicit_opt_in_and_finite_limits(
+    site: Site, tmp_path: Path
+) -> None:
+    for options in [
+        ["--max-requests", "3"],
+        ["--max-redirects", "1"],
+        ["--max-retries", "1"],
+        ["--max-discoveries", "10"],
+        ["--follow-links", "--max-discoveries", "-1"],
+        ["--follow-links", "--max-requests", "10001"],
+        ["--follow-links", "--max-redirects", "-1"],
+        ["--follow-links", "--max-retries", "-1"],
+    ]:
+        assert main(crawl(site, tmp_path, *options)) == 1, options
     assert site.paths == []
     assert not list(tmp_path.iterdir())
 
