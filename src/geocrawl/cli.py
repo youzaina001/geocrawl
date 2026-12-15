@@ -1,5 +1,5 @@
 # geocrawl CLI
-"""Thin entrypoint: crawl freshness build, promote, and demo."""
+"""Thin entrypoint: controlled crawling and offline comparison."""
 
 from __future__ import annotations
 
@@ -11,9 +11,20 @@ from pathlib import Path
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="geocrawl",
-        description="Measure how much new prose a later web crawl adds.",
+        description="Fetch a controlled seed or compare archived crawls.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    crawl = sub.add_parser("crawl", help="Fetch one seed on an approved loopback HTTP site")
+    crawl.add_argument("seed")
+    crawl.add_argument("--allow-origin", required=True, help="http://127.0.0.1:PORT")
+    crawl.add_argument(
+        "--max-requests", type=int, choices=(1, 2), default=2,
+        help="Total requests, including robots.txt",
+    )
+    crawl.add_argument("--max-bytes", type=int, default=1048576, help="Seed body limit in bytes")
+    crawl.add_argument("--timeout", type=float, default=5, help="Total crawl deadline in seconds")
+    crawl.add_argument("--runs-dir", type=Path, default=Path("data/crawls"))
 
     build_parser = sub.add_parser(
         "build",
@@ -51,7 +62,20 @@ def _run(args: argparse.Namespace) -> int:
     from geocrawl.publish import build_run, promote, run_offline_demo
 
     try:
-        if args.command == "build":
+        if args.command == "crawl":
+            import duckdb
+
+            from geocrawl.crawl import crawl_seed
+
+            try:
+                report = crawl_seed(
+                    args.seed, args.allow_origin, args.runs_dir,
+                    args.max_requests, args.max_bytes, args.timeout,
+                )
+            except duckdb.Error as exc:
+                raise ValueError(f"Cannot save crawl record: {exc}") from exc
+            print(report)
+        elif args.command == "build":
             print(f"Built candidate {build_run(args.manifest, args.runs_dir)}")
         elif args.command == "promote":
             result = promote(

@@ -71,15 +71,20 @@ def _git(folder: Path, *args: str) -> subprocess.CompletedProcess[str]:
         raise ValueError(f"Cannot resolve producing commit: git is not available ({exc})") from exc
 
 
+def resolve_commit(folder: Path) -> str:
+    head = _git(folder, "rev-parse", "--verify", "HEAD")
+    commit = head.stdout.strip()
+    if head.returncode != 0 or not _COMMIT_RE.fullmatch(commit):
+        raise ValueError(f"Cannot resolve producing commit for {folder}: {head.stderr.strip()}")
+    return commit
+
+
 def resolve_clean_commit(manifest_path: Path) -> str:
     """Return HEAD for the repository holding the manifest, refusing uncommitted inputs."""
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
     folder = manifest_path.resolve().parent
-    head = _git(folder, "rev-parse", "--verify", "HEAD")
-    commit = head.stdout.strip()
-    if head.returncode != 0 or not _COMMIT_RE.fullmatch(commit):
-        raise ValueError(f"Cannot resolve producing commit for {folder}: {head.stderr.strip()}")
+    commit = resolve_commit(folder)
     status = _git(folder, "status", "--porcelain", "--untracked-files=all", "--", ".")
     if status.returncode != 0:
         raise ValueError(f"Cannot check {folder} for uncommitted changes: {status.stderr.strip()}")
