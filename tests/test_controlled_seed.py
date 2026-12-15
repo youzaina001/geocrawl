@@ -9,9 +9,11 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
+from unittest.mock import patch
 
 import duckdb
 import pytest
+from protego import Protego
 
 from geocrawl.cli import main
 from tests.crawl_helpers import REPO, git
@@ -219,17 +221,55 @@ def test_deadline(
     assert report["timeout_seconds"] == 0.3
 
 
-def test_site_delay_cannot_exceed_deadline(
+def test_deadline_interrupts_policy_evaluation(
     site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    site.policy += b"Crawl-delay: 60\n"
+    def slow_parse(rules: str) -> None:
+        # Protego ignores ordinary exceptions while parsing some directives.
+        try:
+            time.sleep(1)
+        except Exception:
+            pass
+        pytest.fail("Policy evaluation continued past the crawl deadline")
+
+    with patch.object(Protego, "parse", slow_parse):
+        assert main(crawl(site, tmp_path, "--timeout", "0.3")) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert site.paths == ["/robots.txt"]
+    assert report["stop_reason"] == "policy_timeout"
+    assert report["policy_status"] == 200
+    assert report["http_status"] is None
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute("SELECT stop_reason FROM run").fetchone() == (
+            "policy_timeout",
+        )
+        assert db.execute(
+            "SELECT kind, http_status, outcome FROM attempts"
+        ).fetchall() == [("policy", 200, "timeout")]
+
+
+@pytest.mark.parametrize(
+    ("rule", "reason"),
+    [(b"Allow: /", "time_limit"), (b"Disallow: /seed", "policy_denied")],
+)
+def test_site_delay_persists_when_seed_is_skipped(
+    site: Site,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    rule: bytes,
+    reason: str,
+) -> None:
+    site.policy = b"User-agent: GeoCrawl\nCrawl-delay: 60\n" + rule
     assert main(crawl(site, tmp_path)) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["stop_reason"] == "time_limit"
+    assert report["stop_reason"] == reason
     assert report["host_delay_seconds"] == 60
     with duckdb.connect(
         tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
     ) as db:
+        assert db.execute("SELECT host_delay_seconds FROM run").fetchone() == (60,)
         assert db.execute(
             "SELECT next_eligible_at >= reserved_at + INTERVAL 60 SECOND FROM attempts"
         ).fetchall() == [(True,)]

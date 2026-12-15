@@ -35,15 +35,18 @@ The operator supplies an encoded URL without a fragment.
 Each run spends its first attempt on a fresh policy lookup. A missing file,
 failed lookup, redirect, oversized body, invalid UTF-8 or missing agent name
 prevents a page request. Protego applies the site's rules to the seed.
-The minimum wait after policy is 100 milliseconds or the applicable longer
-crawl delay. If the wait cannot fit in the remaining budget, the run stops.
+The minimum wait after the lookup is 100 milliseconds or the applicable
+longer crawl delay. GeoCrawl records that delay even when the policy denies
+the seed. If the wait cannot fit in the remaining budget, the run stops.
 There are no retries or link traversal.
 
 The default budget is two attempts. The page limit is 1 MiB by default
 (`--max-bytes`, 1 byte to 16 MiB). Policy has a separate 512 KiB ceiling.
-The deadline covers both requests and waiting (`--timeout`, five seconds by
-default, at most 300 seconds). The command uses a POSIX interval timer so a
-slow stream cannot continually renew the socket timeout.
+Both requests, policy evaluation and waiting share one deadline (`--timeout`,
+five seconds by default, at most 300 seconds). A POSIX interval timer stops
+slow streams and rule processing. If time runs out while checking the rules,
+GeoCrawl records `policy_timeout` and keeps the HTTP status from the lookup.
+The command can finish saving the result after the deadline.
 
 ## Inspect a run
 

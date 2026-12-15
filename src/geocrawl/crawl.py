@@ -3,6 +3,8 @@
 import re
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -20,23 +22,36 @@ POLICY_BYTES = 512 * 1024
 HOST_DELAY = 0.1
 
 
+class _DeadlineExpired(BaseException):
+    """Escape parsers that catch Exception to ignore malformed directives."""
+
+
 def _deadline_elapsed(signum: int, frame: FrameType | None) -> None:
-    raise TimeoutError
+    raise _DeadlineExpired
+
+
+@contextmanager
+def _until(deadline: float) -> Iterator[float]:
+    """Bound slow streams and policy evaluation without interrupting database writes."""
+    previous = signal.signal(signal.SIGALRM, _deadline_elapsed)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DeadlineExpired
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield remaining
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _fetch(
-    port: int, target: str, limit: int, deadline: float
+    port: int, target: str, limit: int, timeout: float
 ) -> tuple[int | None, str, bytes]:
     """Use a direct connection, with no ambient proxies or automatic redirects."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return None, "timeout", b""
-    connection = HTTPConnection("127.0.0.1", port, timeout=remaining)
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     status = None
-    # A socket timeout alone restarts on each read from a slow sender.
-    previous = signal.signal(signal.SIGALRM, _deadline_elapsed)
     try:
-        signal.setitimer(signal.ITIMER_REAL, remaining)
         connection.request("GET", target, headers={"User-Agent": AGENT})
         with connection.getresponse() as response:
             status = response.status
@@ -53,13 +68,11 @@ def _fetch(
             if length is not None and len(body) != length:
                 return status, "incomplete", b""
             return status, "complete", body
-    except TimeoutError:
+    except (TimeoutError, _DeadlineExpired):
         return status, "timeout", b""
     except (OSError, HTTPException):
         return status, "error", b""
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
         connection.close()
 
 
@@ -79,12 +92,10 @@ def _policy(
     if not re.search(r"^[ \t]*user-agent[ \t]*:[ \t]*[^#\s]", rules, re.I | re.M):
         return "invalid", HOST_DELAY
     policy = Protego.parse(rules)
-    if not policy.can_fetch(seed, AGENT):
-        return "denied", HOST_DELAY
     delay = max(HOST_DELAY, policy.crawl_delay(AGENT) or 0)
     if delay >= (datetime.max.replace(tzinfo=UTC) - datetime.now(UTC)).total_seconds():
         return "invalid", HOST_DELAY
-    return "allowed", delay
+    return ("allowed" if policy.can_fetch(seed, AGENT) else "denied"), delay
 
 
 def crawl_seed(
@@ -169,10 +180,16 @@ def crawl_seed(
                 "INSERT INTO attempts VALUES (?, ?, ?, ?, NULL, 'reserved')",
                 [number, kind, now, now + timedelta(seconds=delay)],
             )
-            status, outcome, body = _fetch(port, target, limit, deadline)
+            status = None
+            try:
+                with _until(deadline) as remaining:
+                    status, outcome, body = _fetch(port, target, limit, remaining)
+                    if kind == "policy":
+                        outcome, delay = _policy(status, outcome, body, seed)
+            except _DeadlineExpired:
+                outcome = "timeout"
             if kind == "policy":
                 policy_status = status
-                outcome, delay = _policy(status, outcome, body, seed)
             else:
                 seed_status = status
             db.execute(
