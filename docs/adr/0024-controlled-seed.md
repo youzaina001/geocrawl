@@ -47,6 +47,8 @@ five seconds by default, at most 300 seconds). A POSIX interval timer stops
 slow streams and rule processing. If time runs out while checking the rules,
 GeoCrawl records `policy_timeout` and keeps the HTTP status from the lookup.
 The command can finish saving the result after the deadline.
+If the launching process blocks `SIGALRM`, the command exits with status 1
+before creating a run or contacting the site.
 
 ## Inspect a run
 
@@ -66,7 +68,11 @@ and `http_status` for the outcome. Invalid inputs and storage errors exit
 with a nonzero status. The revision identifies the checkout's HEAD.
 
 Each attempt reserves capacity and records the next eligible host time on
-disk before dispatch. An interrupted attempt can remain reserved without
+disk before dispatch. If the deadline expires during this write, the run
+stops with `time_limit`. The attempt has outcome `not_dispatched` and no
+HTTP status. The reservation still counts against the request limit.
+
+An interrupted attempt can remain reserved without
 a known HTTP outcome. A missing finish time marks an unfinished run.
 Recovery belongs to a later change. Responses are discarded. Keep the
 database private because the seed may include a sensitive query.

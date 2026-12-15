@@ -31,13 +31,14 @@ def _deadline_elapsed(signum: int, frame: FrameType | None) -> None:
 
 
 @contextmanager
-def _until(deadline: float) -> Iterator[float]:
+def _crawl_alarm(deadline: float) -> Iterator[float | None]:
     """Bound slow streams and policy evaluation without interrupting database writes."""
     previous = signal.signal(signal.SIGALRM, _deadline_elapsed)
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise _DeadlineExpired
+            yield None
+            return
         signal.setitimer(signal.ITIMER_REAL, remaining)
         yield remaining
     finally:
@@ -121,8 +122,10 @@ def crawl_seed(
         raise ValueError(
             "Expected 1 to 16777216 bytes and a timeout above 0 up to 300 seconds"
         )
-    if not hasattr(signal, "setitimer"):
+    if not hasattr(signal, "setitimer") or not hasattr(signal, "pthread_sigmask"):
         raise ValueError("The controlled crawl requires a POSIX interval timer")
+    if signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, set()):
+        raise ValueError("The controlled crawl requires an unblocked SIGALRM")
 
     revision = resolve_commit(Path(__file__).parent)
     run_id = uuid4().hex
@@ -182,10 +185,13 @@ def crawl_seed(
             )
             status = None
             try:
-                with _until(deadline) as remaining:
-                    status, outcome, body = _fetch(port, target, limit, remaining)
-                    if kind == "policy":
-                        outcome, delay = _policy(status, outcome, body, seed)
+                with _crawl_alarm(deadline) as remaining:
+                    if remaining is None:
+                        outcome = "not_dispatched"
+                    else:
+                        status, outcome, body = _fetch(port, target, limit, remaining)
+                        if kind == "policy":
+                            outcome, delay = _policy(status, outcome, body, seed)
             except _DeadlineExpired:
                 outcome = "timeout"
             if kind == "policy":
@@ -197,7 +203,9 @@ def crawl_seed(
                    next_eligible_at = now() + ? * INTERVAL 1 SECOND WHERE number = ?""",
                 [status, outcome, delay, number],
             )
-            reason = f"{kind}_{outcome}"
+            reason = (
+                "time_limit" if outcome == "not_dispatched" else f"{kind}_{outcome}"
+            )
             if outcome != "allowed":
                 break
         db.execute(

@@ -1,6 +1,7 @@
 """Observable traffic and durable results from a controlled crawl."""
 
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -8,7 +9,7 @@ from dataclasses import dataclass, field
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, current_thread, main_thread
 from unittest.mock import patch
 
 import duckdb
@@ -72,15 +73,19 @@ def site() -> Iterator[Site]:
             thread.join()
 
 
-def test_controlled_seed_survives_exit(site: Site, tmp_path: Path) -> None:
-    seed = site.origin + "/seed"
-    result = subprocess.run(
+def run_command(site: Site, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [sys.executable, "-m", "geocrawl.cli", *crawl(site, tmp_path)],
         cwd=REPO,
         text=True,
         capture_output=True,
         timeout=15,
     )
+
+
+def test_controlled_seed_survives_exit(site: Site, tmp_path: Path) -> None:
+    seed = site.origin + "/seed"
+    result = run_command(site, tmp_path)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert site.paths == ["/robots.txt", "/seed"]
@@ -111,6 +116,18 @@ def crawl(site: Site, folder: Path, *options: str) -> list[str]:
         str(folder),
         *options,
     ]
+
+
+def test_blocked_alarm_refuses_crawl_before_traffic(site: Site, tmp_path: Path) -> None:
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    try:
+        result = run_command(site, tmp_path)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    assert result.returncode == 1
+    assert "SIGALRM" in result.stderr
+    assert site.paths == []
+    assert not list(tmp_path.iterdir())
 
 
 def test_one_request_only_buys_policy(
@@ -219,6 +236,38 @@ def test_deadline(
     assert site.paths[-1] == delayed
     assert report["stop_reason"] == reason
     assert report["timeout_seconds"] == 0.3
+
+
+@pytest.mark.parametrize("kind", ["policy", "seed"])
+def test_deadline_expires_during_reservation(
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    monotonic = time.monotonic
+
+    def clock() -> float:
+        # Advance the command clock once a separate reader can see the reservation.
+        if current_thread() is main_thread():
+            for path in tmp_path.glob("*/crawl.duckdb"):
+                with duckdb.connect(path) as reader:
+                    if reader.execute(
+                        "SELECT 1 FROM attempts WHERE kind = ?", [kind]
+                    ).fetchone():
+                        return monotonic() + 10
+        return monotonic()
+
+    with patch.object(time, "monotonic", clock):
+        assert main(crawl(site, tmp_path)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert site.paths == ([] if kind == "policy" else ["/robots.txt"])
+    assert report["stop_reason"] == "time_limit"
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute("SELECT stop_reason FROM run").fetchone() == ("time_limit",)
+        assert db.execute(
+            "SELECT outcome, http_status, next_eligible_at > reserved_at FROM attempts WHERE kind = ?",
+            [kind],
+        ).fetchall() == [("not_dispatched", None, True)]
 
 
 def test_deadline_interrupts_policy_evaluation(
