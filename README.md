@@ -23,12 +23,17 @@ make preview   # promote the Cloudflare sample to data/site/ and serve locally
 make check     # pytest, Ruff, mypy and explorer JS unit tests
 ```
 
-`make demo` writes one run per sample under `data/demo/<sample>/runs/`. Each
-run has a public `comparison.json` and a maintainer `run-summary.json`. The
-headline figure is `summary.distinct_new_words` in `comparison.json`: 1694 for
-the Cloudflare sample. A small handwritten sample must report exactly one,
-or the demo stops before writing. Run `make test-browser` where Node >= 22 and
-Google Chrome are installed to verify the explorer end-to-end.
+`make demo` writes `comparison.json` and a private `run-summary.json` under
+`data/demo/<sample>/runs/<run>/`. Check `summary.distinct_new_words` for 1,694
+in the Cloudflare comparison. Both handwritten pages have one new word, counted once
+across the crawl. Run `make test-browser` with Node 22 or newer and Google Chrome.
+
+## Reproduce the archived comparison
+
+In a fresh clone, run `git switch --detach c3fa393a76e65cb8a2b9854a2d56580262ad1867`
+before `make install`, then run `UV_OFFLINE=1 make demo`. The bundled captures
+produce the counts above. Future releases must preserve both links at the top of
+this page and the comparison data at `/projects/geocrawl/comparison.json`.
 
 ## How it works
 

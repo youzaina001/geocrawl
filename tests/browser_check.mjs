@@ -327,7 +327,6 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
 
     // Verify row click preserves list DOM nodes (no rebuild) and keyboard Enter updates detail & keeps focus.
     if (expectedListedDefault.length > 1) {
-      const targetPage = expectedListedDefault[1];
       const clickPreserved = await cdp.evaluate(
         sessionId,
         `(() => {
@@ -345,17 +344,11 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
       );
       assert.equal(clickPreserved.sameNode, true, "Selecting a row must not rebuild the page list DOM");
       assert.equal(clickPreserved.selected, "true");
-      assert.equal(clickPreserved.detailUrl, targetPage.url);
+      assert.equal(clickPreserved.detailUrl, expectedListedDefault[1].url);
 
-      // Focus and press Enter on the last row (or targetPage).
-      await cdp.evaluate(
-        sessionId,
-        `(() => {
-          const rows = Array.from(document.querySelectorAll("[data-page-row]"));
-          rows[0].click();
-          rows[1].focus();
-        })()`,
-      );
+      // Return to the first row (the archived changelog) with the keyboard.
+      const targetPage = expectedListedDefault[0];
+      await cdp.evaluate(sessionId, 'document.querySelector("[data-page-row]").focus()');
       await cdp.send(
         "Input.dispatchKeyEvent",
         { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" },
@@ -387,6 +380,14 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
           ? `${NUMBER_FORMAT.format(targetPage.new_words)} new words`
           : "Comparison incomplete";
       assert.equal(enterResult.detailWords, expectedWordsText);
+      if (strictCloudflareDemo) {
+        assert.equal(enterResult.detailUrl, "https://developers.cloudflare.com/ai-crawl-control/changelog/");
+        assert.equal(enterResult.detailWords, "1,222 new words");
+        assert.deepEqual(enterResult.links.map((link) => link.href), [
+          targetPage.earlier_capture_url,
+          targetPage.later_capture_url,
+        ]);
+      }
       const expectedAllowedLinks = [targetPage.earlier_capture_url, targetPage.later_capture_url].filter(
         (u) => u !== null && isAllowedArchiveUrl(u, comparison.archive_host),
       );
@@ -512,6 +513,7 @@ async function verifyPromotedSite(cdp, sessionId, baseUrl, comparison, { strictC
     );
 
     if (strictCloudflareDemo) {
+      assert.equal(await cdp.evaluate(sessionId, "location.pathname"), "/projects/geocrawl/");
       assert.equal(comparison.sample_id, "cloudflare-ai-crawl-control");
       assert.equal(firstScreen.wordBalance, "1,697 words across pages, minus 3 from repeated passages.");
       assert.equal(firstScreen.summaryWords.replace(/,/g, ""), "1694");
@@ -1057,7 +1059,7 @@ async function main() {
     );
     const comparison = JSON.parse(fs.readFileSync(comparisonPath, "utf8"));
 
-    siteServer = await startStaticServer(siteDir);
+    siteServer = await startStaticServer(siteDir, providedSiteDir ? "" : "/projects/geocrawl");
     shutdown.add(() => siteServer.close());
 
     const launched = await launchChrome(chromeUserDataDir, {
