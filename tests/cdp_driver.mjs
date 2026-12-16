@@ -56,7 +56,7 @@ function writeTextResponse(res, status, message) {
 /**
  * Start an ephemeral 127.0.0.1 HTTP server that refuses traversal, symlinks, and non-regular files.
  */
-export function startStaticServer(rootDir) {
+export function startStaticServer(rootDir, mount = "") {
   const resolvedRoot = fs.realpathSync(rootDir);
 
   const server = http.createServer((req, res) => {
@@ -96,6 +96,11 @@ export function startStaticServer(rootDir) {
       }
     }
 
+    if (!pathname.startsWith(`${mount}/`)) {
+      writeTextResponse(res, 404, "Not Found");
+      return;
+    }
+    pathname = pathname.slice(mount.length);
     const relativePath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     const candidatePath = path.resolve(resolvedRoot, relativePath);
     if (
@@ -167,7 +172,7 @@ export function startStaticServer(rootDir) {
       }
       resolve({
         server,
-        baseUrl: `http://127.0.0.1:${address.port}`,
+        baseUrl: `http://127.0.0.1:${address.port}${mount}`,
         close: () =>
           new Promise((resolveClose) => {
             server.closeAllConnections?.();
