@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=1.0.0",
+    "protego>=0.7.0",
     "selectolax>=1.0.2",
 ]
 

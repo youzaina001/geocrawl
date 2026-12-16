@@ -1,0 +1,3 @@
+User-agent: GeoCrawl
+Allow: /index.html
+Disallow: /
