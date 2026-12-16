@@ -8,12 +8,8 @@ import path from "node:path";
 
 export const DEFAULT_CHROME_BIN = process.env.CHROME_BIN || "/usr/bin/google-chrome";
 export const DEFAULT_CHROME_STARTUP_TIMEOUT_MS = (() => {
-  const raw = process.env.CHROME_STARTUP_TIMEOUT_MS;
-  if (!raw) {
-    return 15000;
-  }
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 15000;
+  const parsed = Number(process.env.CHROME_STARTUP_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 30_000;
 })();
 
 const MIME_TYPES = new Map([
@@ -540,7 +536,7 @@ export async function launchChrome(
         terminateChrome(proc, null).finally(() => {
           reject(
             new Error(
-              `Timed out waiting for headless Chrome DevTools URL. Stderr:\n${stderrChunks.join("")}`,
+              `Timed out waiting for headless Chrome DevTools URL after ${startupTimeoutMs} ms. Stderr:\n${stderrChunks.join("")}`,
             ),
           );
         });
