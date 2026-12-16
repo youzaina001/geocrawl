@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -11,7 +14,7 @@ import {
   validateAttributionLink,
   validateComparisonPayload,
 } from "../explorer/lib.js";
-import { CdpClient } from "./cdp_driver.mjs";
+import { CdpClient, launchChrome } from "./cdp_driver.mjs";
 
 const COMMIT_A = "a".repeat(40);
 const SHA256_B = "b".repeat(64);
@@ -589,6 +592,66 @@ test("static explorer assets are self-contained, free of innerHTML, and expose r
 
   assert.match(html, /aria-live=["']polite["']/i);
   assert.doesNotMatch(html + css + js + libJs, /[\u2013\u2014]/, "UI files must not use em or en dashes");
+});
+
+function mockChrome(t) {
+  const proc = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    exitCode: null,
+    signalCode: null,
+    kill(signal) {
+      this.signalCode = signal;
+      this.emit("exit", null, signal);
+      return true;
+    },
+  });
+  const spawn = t.mock.method(childProcess, "spawn", () => proc);
+  syncBuiltinESMExports();
+  t.after(() => {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  return proc;
+}
+
+test("launchChrome accepts a DevTools announcement after a slow cold start", async (t) => {
+  const override = process.env.CHROME_STARTUP_TIMEOUT_MS;
+  if (override !== undefined) {
+    delete process.env.CHROME_STARTUP_TIMEOUT_MS;
+    t.after(() => {
+      process.env.CHROME_STARTUP_TIMEOUT_MS = override;
+    });
+  }
+  const { launchChrome: launchWithDefaults } = await import("./cdp_driver.mjs?defaults");
+  const proc = mockChrome(t);
+  const started = launchWithDefaults("profile");
+  t.mock.timers.tick(16_000);
+  const url = "ws://127.0.0.1:9222/devtools/browser/slow";
+  proc.stderr.emit("data", `DevTools listening on ${url}\n`);
+  assert.equal((await started).wsUrl, url);
+  assert.equal(proc.signalCode, null);
+});
+
+test("launchChrome stops a stalled browser at the requested deadline and reports its output", async (t) => {
+  const proc = mockChrome(t);
+  const started = launchChrome("profile", { startupTimeoutMs: 40 });
+  proc.stderr.emit("data", "still starting");
+  t.mock.timers.tick(39);
+  assert.equal(proc.signalCode, null);
+  t.mock.timers.tick(1);
+  await assert.rejects(started, /Timed out .* after 40 ms\. Stderr:\nstill starting/);
+  assert.equal(proc.signalCode, "SIGTERM");
+});
+
+test("launchChrome reports an early exit immediately with the browser error", async (t) => {
+  const proc = mockChrome(t);
+  const started = launchChrome("profile");
+  proc.stderr.emit("data", "profile in use");
+  proc.emit("exit", 1, null);
+  await assert.rejects(started, /Chrome exited before DevTools started .*code=1.*profile in use/s);
+  assert.equal(proc.signalCode, null);
 });
 
 test("CdpClient.navigate handles mid-navigation socket close, closed client, errorText, and load timeout without unhandled rejections", async () => {
