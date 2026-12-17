@@ -1305,3 +1305,216 @@ def test_encoded_separator_redirect_is_policy_denied(
             ("link", site.origin + "/jump", "queued"),
             ("redirect", site.origin + "/a%2F..%2Fprivate.html", "policy_denied"),
         ]
+
+
+def test_deadline_interrupts_link_enumeration(
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from geocrawl.fetch import DeadlineExpired
+
+    def interrupted_links(html: str) -> Iterator[tuple[str, str]]:
+        yield "", "/known"
+        raise DeadlineExpired
+
+    with patch("geocrawl.frontier.page_links", interrupted_links):
+        assert main(crawl(site, tmp_path, "--follow-links", "--max-requests", "6")) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert site.paths == ["/robots.txt", "/seed"]
+    assert report["stop_reason"] == "time_limit"
+    assert report["discovery_truncated"] is True
+    assert report["discovery_count"] == report["remaining_count"] == 1
+    with duckdb.connect(tmp_path / report["run_id"] / "crawl.duckdb") as db:
+        assert db.execute(
+            "SELECT discovery_truncated, stop_reason FROM run"
+        ).fetchone() == (True, "time_limit")
+        assert db.execute("SELECT target FROM discoveries").fetchall() == [
+            (site.origin + "/known",)
+        ]
+        assert db.execute("SELECT url FROM pending").fetchall() == [
+            (site.origin + "/known",)
+        ]
+        assert db.execute(
+            "SELECT http_status, outcome FROM attempts WHERE kind='seed'"
+        ).fetchone() == (200, "timeout")
+
+
+@pytest.mark.parametrize("cap", [5, 6, 7])
+def test_retry_precedes_queue_and_retains_redirect_depth(
+    site: Site, tmp_path: Path, cap: int
+) -> None:
+    site.pages = {
+        "/seed": b'<a href="/go">go</a><a href="/other">other</a>',
+        "/other": b'<a href="/tail">tail</a>',
+    }
+    site.redirects = {"/go": "/busy", "/busy": "/beyond"}
+    site.failures["/busy"] = 1
+    result = run_command(
+        site,
+        tmp_path,
+        "--follow-links",
+        "--max-requests",
+        str(cap),
+        "--max-retries",
+        "1",
+        "--max-redirects",
+        "1",
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert (
+        site.paths
+        == ["/robots.txt", "/seed", "/go", "/other", "/busy", "/busy", "/tail"][:cap]
+    )
+    with duckdb.connect(tmp_path / report["run_id"] / "crawl.duckdb") as db:
+        assert db.execute(
+            "SELECT target, redirects, decision FROM discoveries WHERE kind='redirect' ORDER BY number"
+        ).fetchall() == [(site.origin + "/busy", 1, "queued")] + (
+            [(site.origin + "/beyond", 2, "redirect_limit")] if cap >= 6 else []
+        )
+        assert db.execute(
+            "SELECT url, retry, redirects FROM pending ORDER BY number"
+        ).fetchall() == (
+            ([(site.origin + "/busy", 1, 1)] if cap == 5 else [])
+            + ([(site.origin + "/tail", 0, 0)] if cap < 7 else [])
+        )
+        assert db.execute(
+            "SELECT retry, http_status FROM attempts WHERE url=? ORDER BY number",
+            [site.origin + "/busy"],
+        ).fetchall() == [(0, 503)] + ([(1, 302)] if cap >= 6 else [])
+
+
+def test_cli_default_traversal_limits(site: Site, tmp_path: Path) -> None:
+    result = run_command(site, tmp_path, "--follow-links")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["max_discoveries"] == 1000
+    assert report["max_redirects"] == 5
+    with duckdb.connect(tmp_path / report["run_id"] / "crawl.duckdb") as db:
+        assert db.execute(
+            "SELECT max_discoveries, max_redirects FROM run"
+        ).fetchone() == (1000, 5)
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "outcome"),
+    [
+        ("partial", 206, "error"),
+        ("redirect", 302, "missing_location"),
+        ("reset", 200, "incomplete"),
+    ],
+)
+def test_seed_only_failure_stop_reasons(
+    site: Site, tmp_path: Path, failure: str, status: int, outcome: str
+) -> None:
+    if failure == "partial":
+        site.statuses["/seed"] = 206
+    elif failure == "redirect":
+        site.redirects["/seed"] = None
+    else:
+        site.interrupt_seed = "reset"
+    result = run_command(site, tmp_path)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["stop_reason"] == "seed_" + outcome
+    assert report["http_status"] == status
+    assert site.paths == ["/robots.txt", "/seed"]
+    with duckdb.connect(tmp_path / report["run_id"] / "crawl.duckdb") as db:
+        assert db.execute("SELECT stop_reason FROM run").fetchone() == (
+            "seed_" + outcome,
+        )
+        assert db.execute(
+            "SELECT retry, http_status, outcome FROM attempts WHERE kind='seed'"
+        ).fetchall() == [(0, status, outcome)]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
+
+
+def test_adr0025_walkthrough_matches_golden(site: Site, tmp_path: Path) -> None:
+    fixture = REPO / "fixtures" / "controlled-site"
+    site.policy = (fixture / "robots.txt").read_bytes()
+    site.pages = {
+        "/" + name: (fixture / name).read_bytes()
+        for name in ("index.html", "next.html")
+    }
+    result = _run_crawl_url(
+        site.origin + "/index.html",
+        site.origin,
+        tmp_path,
+        "--follow-links",
+        "--max-requests",
+        "6",
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    with duckdb.connect(tmp_path / report["run_id"] / "crawl.duckdb") as db:
+        actual = {
+            "paths": site.paths,
+            "run": db.execute(
+                "SELECT stop_reason, discovery_count, discovery_truncated, remaining_count FROM run"
+            ).fetchall(),
+            "attempts": db.execute(
+                "SELECT url, retry, outcome, http_status FROM attempts ORDER BY number"
+            ).fetchall(),
+            "discoveries": db.execute(
+                "SELECT parent, target, kind, decision, redirects FROM discoveries ORDER BY number"
+            ).fetchall(),
+            "pending": db.execute(
+                "SELECT url, retry, redirects FROM pending ORDER BY number"
+            ).fetchall(),
+        }
+    # Normalize only the ephemeral origin; timestamps and waits are not golden values.
+    normalized = json.loads(json.dumps(actual).replace(site.origin, "{origin}"))
+    assert normalized == json.loads(
+        (REPO / "tests" / "fixtures" / "adr0025-walkthrough.json").read_text()
+    )
+
+
+def test_connection_error_before_status_retries(
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from http.client import HTTPConnection
+
+    original_request = HTTPConnection.request
+    failed = False
+
+    def request(
+        connection: HTTPConnection,
+        method: str,
+        url: str,
+        body: bytes | str | None = None,
+        headers: dict[str, str] | None = None,
+        *,
+        encode_chunked: bool = False,
+    ) -> None:
+        nonlocal failed
+        if url == "/seed" and not failed:
+            failed = True
+            raise ConnectionRefusedError("controlled connection failure before status")
+        original_request(
+            connection, method, url, body, headers or {}, encode_chunked=encode_chunked
+        )
+
+    with patch("geocrawl.fetch.HTTPConnection.request", request):
+        assert (
+            main(
+                crawl(
+                    site,
+                    tmp_path,
+                    "--follow-links",
+                    "--max-requests",
+                    "3",
+                    "--max-retries",
+                    "1",
+                )
+            )
+            == 0
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert failed
+    assert site.paths == ["/robots.txt", "/seed"]
+    assert report["stop_reason"] == "queue_empty"
+    with duckdb.connect(tmp_path / report["run_id"] / "crawl.duckdb") as db:
+        assert db.execute(
+            "SELECT retry, http_status, outcome, wait_seconds >= 0.1 FROM attempts WHERE kind='seed' ORDER BY number"
+        ).fetchall() == [(0, None, "error", True), (1, 200, "complete", True)]
+        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
