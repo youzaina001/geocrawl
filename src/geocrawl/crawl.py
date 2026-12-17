@@ -13,7 +13,7 @@ import duckdb
 from protego import Protego
 
 from geocrawl.fetch import AGENT, DeadlineExpired, Response, crawl_alarm, fetch
-from geocrawl.frontier import Discovery, Frontier, Request, Traversal
+from geocrawl.frontier import Discovery, Frontier, Request, Traversal, resolve_url
 from geocrawl.publish import resolve_commit
 
 POLICY_BYTES = 512 * 1024
@@ -170,13 +170,14 @@ def crawl_seed(
     if (
         not port
         or origin != f"http://127.0.0.1:{port}"
-        or not seed.startswith(origin + "/")
+        or not seed.startswith((origin + "/", origin + "?"))
     ):
         raise ValueError(
             "Expected a seed under the approved http://127.0.0.1:PORT origin"
         )
-    if not seed.isascii() or not seed.isprintable() or " " in seed or "#" in seed:
+    if "#" in seed:
         raise ValueError("Use a URL encoded seed without a fragment")
+    seed = resolve_url(seed, origin)
     if not 1 <= max_bytes <= 16 * 1024 * 1024 or not 0 < timeout <= 300:
         raise ValueError(
             "Expected 1 to 16777216 bytes and a timeout above 0 up to 300 seconds"

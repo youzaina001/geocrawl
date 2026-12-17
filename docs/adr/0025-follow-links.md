@@ -32,12 +32,19 @@ fetches one fresh policy for this run. Every page, redirect target and
 retry must pass the same origin and policy rules. Policy redirects stop
 the run. No other site receives a policy lookup.
 
-The crawler reads anchors from complete `text/html` pages as UTF-8.
-It resolves relative references using the page URL and a preceding HTML
-base if supplied. It drops fragments, keeps queries and compares the
-resulting encoded URLs exactly. Each observation keeps its parent and
-timestamp. The first eligible discovery enters the queue. Later references
-to that URL remain visible as duplicates. Pages run in discovery order.
+The crawler reads complete `text/html` pages as UTF-8. It follows anchors
+in the document, including hidden links and links for screen readers.
+Markup inside a script or template produces no links. Relative links use
+the first preceding HTML base with an `href`, even when hidden, or the page
+URL if there is no such base.
+
+The seed, links and redirects use the same path for policy checks and
+requests. GeoCrawl resolves literal dot segments such as `/a/../private`
+to `/private`. A query on the origin alone uses the root path `/`.
+It drops link fragments, keeps queries and compares the resulting encoded
+URLs exactly. Each observation keeps its parent and timestamp. The first
+eligible discovery enters the queue. Later references to that URL remain
+visible as duplicates. Pages run in discovery order.
 
 | Option | Default | Limit with traversal enabled |
 | --- | --- | --- |
@@ -48,8 +55,10 @@ to that URL remain visible as duplicates. Pages run in discovery order.
 | `--max-bytes` | 1 MiB | 1 byte to 16 MiB per page. Policy has a separate 512 KiB limit |
 | `--timeout` | 5 seconds | Above zero through 300 seconds for the run |
 
-Retries go first and retain the redirect depth. Each request after the
-policy waits at least 100 ms or the longer site delay. A single deadline
+A truncated body or a connection reset during a successful response leaves
+the HTTP status intact and records `incomplete`. Retries go first and
+retain the redirect depth. Each request after the policy waits at least
+100 ms or the longer site delay. A single deadline
 covers waiting, network activity, policy evaluation and link discovery.
 Saving results may finish later.
 

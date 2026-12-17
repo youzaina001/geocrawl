@@ -12,6 +12,30 @@ from geocrawl.extract import page_links
 from geocrawl.fetch import AGENT, Response
 
 
+def resolve_url(url: str, origin: str) -> str:
+    """Keep the approved path identical for policy, deduplication and dispatch."""
+    if url == origin or url.startswith(origin + "?"):
+        url = origin + "/" + url[len(origin) :]
+    elif not url.startswith(origin + "/"):
+        return url
+    if not url.isascii() or not url.isprintable() or " " in url or "\\" in url:
+        raise ValueError("Use a URL encoded address")
+    if "/." not in url:
+        return url
+    # Only literal dot segments change. Escapes, empty segments and queries matter.
+    path, marker, query = url[len(origin) :].partition("?")
+    resolved: list[str] = []
+    for segment in path[1:].split("/"):
+        if segment == "..":
+            if resolved:
+                resolved.pop()
+        elif segment != ".":
+            resolved.append(segment)
+    if path.endswith(("/.", "/..")):
+        resolved.append("")
+    return origin + "/" + "/".join(resolved) + marker + query
+
+
 @dataclass(frozen=True)
 class Traversal:
     max_redirects: int
@@ -106,25 +130,17 @@ class Frontier:
             self.truncated = True
             return
         hops = parent.redirects + 1 if redirect else 0
+        target = href
         try:
             target = urljoin(urljoin(parent.url, base), href).partition("#")[0]
+            target = resolve_url(target, self.origin)
         except ValueError:
-            target = href
             decision = "invalid_url"
         else:
-            if target == self.origin:
-                target += "/"
             if redirect and not href:
                 decision = "missing_location"
             elif not target.startswith(self.origin + "/"):
                 decision = "outside_origin"
-            elif (
-                not target.isascii()
-                or not target.isprintable()
-                or " " in target
-                or "\\" in target
-            ):
-                decision = "invalid_url"
             elif target in self.seen:
                 decision = "duplicate"
             elif hops > self.limits.max_redirects:

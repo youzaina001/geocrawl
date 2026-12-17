@@ -2,6 +2,8 @@
 
 import json
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -33,6 +35,7 @@ class Site:
     content_types: dict[str, str] = field(default_factory=dict)
     redirects: dict[str, str] = field(default_factory=dict)
     failures: dict[str, int] = field(default_factory=dict)
+    interrupt_seed: str = ""
     delay: str = ""
     seed_seen: Event = field(default_factory=Event)
     release: Event = field(default_factory=Event)
@@ -69,6 +72,22 @@ def controlled_site() -> Iterator[Site]:
             self.send_response(
                 code if self.headers.get("User-Agent") == "GeoCrawl" else 403
             )
+            if self.path == "/seed" and controlled.interrupt_seed:
+                failure, controlled.interrupt_seed = controlled.interrupt_seed, ""
+                if failure == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"5\r\nab")
+                else:
+                    self.send_header("Content-Length", "5")
+                    self.end_headers()
+                    self.wfile.write(b"ab")
+                    # Reset the connection while the client is reading the body.
+                    self.connection.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+                    self.connection.close()
+                return
             if 300 <= code < 400:
                 self.send_header(
                     "Location", controlled.redirects.get(self.path, "/unexpected")
@@ -165,7 +184,7 @@ def test_follow_links_retains_all_parents_and_stops_at_cycles(
 ) -> None:
     site.pages = {
         "/seed": b'<a href="left">L</a><a href="right">R</a><a href="left#intro">L</a>',
-        "/left": b'<a href="shared#first">S</a>',
+        "/left": b'<a class="sr-only" href="shared#first">S</a>',
         "/right": b'<a href="./shared#second">S</a>',
         "/shared": b'<a href="seed#top">back</a>',
     }
@@ -193,6 +212,30 @@ def test_follow_links_retains_all_parents_and_stops_at_cycles(
         assert db.execute("SELECT url FROM attempts ORDER BY number").fetchall() == [
             (site.origin + path,) for path in site.paths
         ]
+
+
+def test_links_use_hidden_base_and_ignore_inert_content(
+    site: Site, tmp_path: Path
+) -> None:
+    site.pages["/seed"] = (
+        b'<base hidden href="/sub/">'
+        b'<a href="next">N</a>'
+        b'<div aria-hidden="true"><a href="aria">A</a></div>'
+        b'<div id="donato"><a href="donato">D</a></div>'
+        b'<div hidden><a href="hidden">H</a></div>'
+        b'<template><a href="template">T</a></template>'
+        b'<script>"<a href=script>"</script>'
+    )
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "10")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == [
+        "/robots.txt",
+        "/seed",
+        "/sub/next",
+        "/sub/aria",
+        "/sub/donato",
+        "/sub/hidden",
+    ]
 
 
 def test_links_and_redirects_enforce_origin_policy_and_hop_limit(
@@ -246,6 +289,97 @@ def test_links_and_redirects_enforce_origin_policy_and_hop_limit(
             ).fetchall()
             == [("allowed", 200), ("complete", 200)] + [("redirect", 302)] * 4
         )
+
+
+def test_absolute_targets_use_the_same_path_for_policy_and_fetch(
+    site: Site, tmp_path: Path
+) -> None:
+    site.policy = b"User-agent: *\nDisallow: /private\n"
+    site.pages["/seed"] = (
+        f'<a href="{site.origin}/a/../private">denied</a>'
+        '<a href="/jump">redirect</a><a href="/shared">shared</a>'
+        f'<a href="{site.origin}/./shared#top">same</a>'
+        f'<a href="{site.origin}/a/../b//%2F?q=/../">encoded</a>'
+    ).encode()
+    site.redirects["/jump"] = site.origin + "/a/../../private"
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "10")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/jump", "/shared", "/b//%2F?q=/../"]
+    with duckdb.connect(
+        tmp_path / json.loads(result.stdout)["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT kind, target, decision FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            ("link", site.origin + "/private", "policy_denied"),
+            ("link", site.origin + "/jump", "queued"),
+            ("link", site.origin + "/shared", "queued"),
+            ("link", site.origin + "/shared", "duplicate"),
+            ("link", site.origin + "/b//%2F?q=/../", "queued"),
+            ("redirect", site.origin + "/private", "policy_denied"),
+        ]
+
+
+def test_seed_policy_checks_the_resolved_path(
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site.policy = b"User-agent: *\nDisallow: /private\n"
+    args = crawl(site, tmp_path)
+    args[1] = site.origin + "/a/../private"
+    assert main(args) == 0
+    assert site.paths == ["/robots.txt"]
+    assert json.loads(capsys.readouterr().out)["stop_reason"] == "policy_denied"
+
+
+def test_root_query_seed_uses_the_approved_path(
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = crawl(site, tmp_path)
+    args[1] = site.origin + "?q=1"
+    assert main(args) == 0
+    assert site.paths == ["/robots.txt", "/?q=1"]
+    assert json.loads(capsys.readouterr().out)["seed"] == site.origin + "/?q=1"
+
+
+@pytest.mark.parametrize("redirect", [False, True], ids=["link", "redirect"])
+def test_root_query_on_approved_origin(
+    site: Site, tmp_path: Path, redirect: bool
+) -> None:
+    target = site.origin + "?q=1"
+    if redirect:
+        site.redirects["/seed"] = target
+    else:
+        site.pages["/seed"] = f'<a href="{target}">query</a>'.encode()
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "4")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/?q=1"]
+    with duckdb.connect(
+        tmp_path / json.loads(result.stdout)["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute("SELECT target, decision FROM discoveries").fetchall() == [
+            (site.origin + "/?q=1", "queued")
+        ]
+
+
+@pytest.mark.parametrize("failure", ["chunked", "reset"])
+def test_interrupted_body_retries_with_status_and_delay(
+    site: Site, tmp_path: Path, failure: str
+) -> None:
+    site.interrupt_seed = failure
+    result = run_command(
+        site, tmp_path, "--follow-links", "--max-requests", "3", "--max-retries", "1"
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed", "/seed"]
+    assert site.arrivals[2] - site.arrivals[1] >= 0.1
+    assert report["stop_reason"] == "queue_empty"
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT retry, http_status, outcome FROM attempts WHERE kind='seed' ORDER BY number"
+        ).fetchall() == [(0, 200, "incomplete"), (1, 200, "complete")]
 
 
 @pytest.mark.parametrize(
@@ -330,6 +464,8 @@ def test_external_html_base_cannot_turn_relative_links_into_local_requests(
     with controlled_site() as other:
         site.pages["/seed"] = (
             f'<base href="{other.origin}/docs/"><a href="relative">outside</a>'
+            '<a href="café">outside</a>'
+            f'<a href="{site.origin}/bad path#part">invalid</a>'
             f'<a href="http://[bad">invalid</a><a href="{site.origin}/ok">local</a>'
         ).encode()
         result = run_command(site, tmp_path, "--follow-links", "--max-requests", "8")
@@ -344,6 +480,8 @@ def test_external_html_base_cannot_turn_relative_links_into_local_requests(
                 "SELECT target, decision FROM discoveries ORDER BY number"
             ).fetchall() == [
                 (other.origin + "/docs/relative", "outside_origin"),
+                (other.origin + "/docs/café", "outside_origin"),
+                (site.origin + "/bad path", "invalid_url"),
                 ("http://[bad", "invalid_url"),
                 (site.origin + "/ok", "queued"),
             ]

@@ -76,6 +76,7 @@ def fetch(port: int, target: str, limit: int, timeout: float) -> Response:
     except (TimeoutError, DeadlineExpired):
         return Response(status, "timeout")
     except (OSError, HTTPException):
-        return Response(status, "error")
+        # An interrupted body has the same retry rules as a short read.
+        return Response(status, "incomplete" if status is not None else "error")
     finally:
         connection.close()

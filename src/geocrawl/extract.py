@@ -169,15 +169,17 @@ def _walk(root: LexborNode, skip_tags: frozenset[str]) -> Iterator[tuple[str, Le
 def page_links(html: str) -> Iterator[tuple[str, str]]:
     """Yield the declared base and each anchor reference in document order."""
     root = _parse(html).root
+    if root is None:
+        return
+    # The prose walker skips hidden elements that can still set a base or link.
     base = None
-    if root is not None:
-        for event, node, tag in _walk(root, HIDDEN_TAGS):
-            if event == "start" and tag == "base" and base is None:
-                base = node.attributes.get("href")
-            elif event == "start" and tag == "a":
-                href = node.attributes.get("href")
-                if href is not None:
-                    yield base or "", href
+    for node in root.traverse():
+        if node.tag == "base" and base is None:
+            base = node.attributes.get("href")
+        elif node.tag == "a":
+            href = node.attributes.get("href")
+            if href is not None:
+                yield base or "", href
 
 
 def _is_standalone_strong(node: LexborNode, container: LexborNode) -> bool:
