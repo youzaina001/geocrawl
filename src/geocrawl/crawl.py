@@ -13,19 +13,26 @@ import duckdb
 from protego import Protego
 
 from geocrawl.fetch import AGENT, DeadlineExpired, Response, crawl_alarm, fetch
-from geocrawl.frontier import Discovery, Frontier, Request, Traversal, resolve_url
+from geocrawl.frontier import (
+    Discovery,
+    Frontier,
+    Request,
+    Traversal,
+    policy_allows,
+    resolve_url,
+)
 from geocrawl.publish import resolve_commit
 
 POLICY_BYTES = 512 * 1024
 HOST_DELAY = 0.1
 
 
-def _policy(response: Response, seed: str) -> tuple[str, float, Protego | None]:
+def _policy(
+    response: Response, seed: str, origin: str
+) -> tuple[str, float, Protego | None]:
     status, outcome, body = response.status, response.outcome, response.body
     if status == 404:
         return "missing", HOST_DELAY, None
-    if outcome == "missing_location":
-        return "redirect", HOST_DELAY, None
     if outcome != "complete":
         return outcome, HOST_DELAY, None
     if status != 200:
@@ -40,7 +47,11 @@ def _policy(response: Response, seed: str) -> tuple[str, float, Protego | None]:
     delay = max(HOST_DELAY, policy.crawl_delay(AGENT) or 0)
     if delay >= (datetime.max.replace(tzinfo=UTC) - datetime.now(UTC)).total_seconds():
         return "invalid", HOST_DELAY, None
-    return ("allowed" if policy.can_fetch(seed, AGENT) else "denied"), delay, policy
+    return (
+        ("allowed" if policy_allows(policy, seed, origin) else "denied"),
+        delay,
+        policy,
+    )
 
 
 def _create_tables(db: duckdb.DuckDBPyConnection) -> None:
@@ -253,7 +264,7 @@ def crawl_seed(
                         response = fetch(port, target, limit, remaining)
                         status, outcome = response.status, response.outcome
                         if kind == "policy":
-                            outcome, delay, policy = _policy(response, seed)
+                            outcome, delay, policy = _policy(response, seed, origin)
                         elif follow_links and policy is not None:
                             frontier.follow(request, response, policy)
             except DeadlineExpired:
@@ -275,7 +286,11 @@ def crawl_seed(
                 reason = "time_limit"
                 break
             if kind == "policy" and outcome != "allowed":
-                reason = f"policy_{outcome}"
+                reason = (
+                    "policy_redirect"
+                    if outcome == "missing_location"
+                    else f"policy_{outcome}"
+                )
                 frontier.pending.clear()
                 break
             if not follow_links and kind == "seed":

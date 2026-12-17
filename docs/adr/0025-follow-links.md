@@ -42,16 +42,21 @@ hidden, or the page URL if there is no such base. An `href` without a value
 counts as an empty reference. An anchor without `href` produces no discovery. An
 absolute link still works when the page declares a malformed base.
 
-The seed, links and redirects use the same path for policy checks and
-requests. GeoCrawl resolves literal and percent-encoded dot segments such as
-`/a/../private` and `/a/%2e%2e/private` to `/private`. Once the origin is
-known, repeated leading slashes in the path become one to match the controlled
-server. Interior slashes stay intact, so `a//b` and `a/b` can lead to different
-pages.
+The seed, links and redirects use the same path for requests, while
+`robots.txt` checks apply to both the resolved request URL and any POSIX
+file-server alias formed by decoding `%2F` separators and collapsing repeated
+slashes and dot segments. GeoCrawl resolves literal and percent-encoded dot
+segments such as `/a/../private` and `/a/%2e%2e/private` to `/private`. Once the
+origin is known, repeated leading slashes in the path become one to match the
+controlled server. Interior slashes and encoded `%2F` stay intact on the wire,
+so `a//b` and `a/b` can lead to different allowed pages while
+`SimpleHTTPRequestHandler` cannot serve denied files via `/a%2F..%2Fprivate` or
+`/a//b`.
 
 A query on the origin alone uses the root path `/`. GeoCrawl drops link
-fragments and keeps an explicit empty query, so `/next?` and `/next`
-remain distinct. It compares the resulting encoded URLs exactly.
+fragments before resolving or recording references, including invalid URLs, and
+keeps an explicit empty query, so `/next?` and `/next` remain distinct. It
+compares the resulting encoded URLs exactly.
 Each observation keeps its parent and timestamp. The first
 eligible discovery enters the queue. Later references to that URL remain
 visible as duplicates. Pages run in discovery order.
@@ -68,7 +73,9 @@ visible as duplicates. Pages run in discovery order.
 A truncated body or a connection reset during a successful response leaves
 the HTTP status intact and records `incomplete`. A redirect status (`301`,
 `302`, `303`, `307`, `308`) without a `Location` header records
-`missing_location` on the attempt and produces no discovery or retry. Retries go
+`missing_location` on the attempt (including `/robots.txt` policy lookups,
+whose run stop reason stays `policy_redirect`) and produces no discovery or
+retry. Retries go
 first and retain the redirect depth. Each request after the policy waits at
 least 100 ms or the longer site delay. A single deadline covers waiting,
 network activity, policy evaluation and link discovery. Observation count is

@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+import re
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
@@ -16,6 +17,26 @@ _SINGLE_DOT = frozenset({".", "%2e"})
 _DOUBLE_DOT = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
 
 
+def _collapse_dots(raw_path: str, *, keep_empty: bool) -> tuple[list[str], bool]:
+    """Fold literal and percent-encoded dot segments while preserving empty state."""
+    resolved: list[str] = []
+    last_dot = False
+    for segment in raw_path.split("/"):
+        if not segment and not keep_empty:
+            continue
+        folded = segment.lower() if len(segment) <= 6 else ""
+        if folded in _DOUBLE_DOT:
+            if resolved:
+                resolved.pop()
+            last_dot = True
+        elif folded in _SINGLE_DOT:
+            last_dot = True
+        else:
+            resolved.append(segment)
+            last_dot = False
+    return resolved, last_dot
+
+
 def resolve_url(url: str, origin: str) -> str:
     """Keep the approved path identical for policy, deduplication and dispatch."""
     if url == origin or url.startswith(origin + "?"):
@@ -27,24 +48,52 @@ def resolve_url(url: str, origin: str) -> str:
     path, marker, query = url[len(origin) :].partition("?")
     if "/." in path or "/%2e" in path or "/%2E" in path:
         # Literal and %2e dot segments resolve; other escapes, empty segments and queries stay intact.
-        resolved: list[str] = []
-        last_dot = False
-        for segment in path[1:].split("/"):
-            folded = segment.lower() if len(segment) <= 6 else ""
-            if folded in _DOUBLE_DOT:
-                if resolved:
-                    resolved.pop()
-                last_dot = True
-            elif folded in _SINGLE_DOT:
-                last_dot = True
-            else:
-                resolved.append(segment)
-                last_dot = False
+        resolved, last_dot = _collapse_dots(path[1:], keep_empty=True)
         if last_dot:
             resolved.append("")
         path = "/".join(resolved)
     # The controlled server treats multiple leading slashes as one.
     return origin + "/" + path.lstrip("/") + marker + query
+
+
+def _policy_aliases(url: str, origin: str) -> tuple[str, ...]:
+    """Return the exact URL plus any POSIX-normalized path alias for policy checks."""
+    if not url.startswith(origin + "/"):
+        return (url,)
+    path, marker, query = url[len(origin) :].partition("?")
+    if "//" not in path and "%2f" not in path.lower():
+        return (url,)
+    raw_slash = path.endswith("/")
+    encoded_slash = path.lower().endswith("%2f")
+    collapsed = re.sub(r"%2f", "/", path, flags=re.IGNORECASE)
+    resolved, last_dot = _collapse_dots(collapsed, keep_empty=False)
+    base_path = "/" + "/".join(resolved)
+    candidates = [url]
+    if raw_slash:
+        alias = (
+            origin
+            + (base_path if base_path == "/" else base_path + "/")
+            + marker
+            + query
+        )
+        if alias not in candidates:
+            candidates.append(alias)
+    else:
+        file_alias = origin + base_path + marker + query
+        if file_alias not in candidates:
+            candidates.append(file_alias)
+        if (last_dot or encoded_slash) and base_path != "/":
+            dir_alias = origin + base_path + "/" + marker + query
+            if dir_alias not in candidates:
+                candidates.append(dir_alias)
+    return tuple(candidates)
+
+
+def policy_allows(policy: Protego, url: str, origin: str) -> bool:
+    """Allow a URL only when policy permits both its exact path and file-server alias."""
+    return all(
+        policy.can_fetch(candidate, AGENT) for candidate in _policy_aliases(url, origin)
+    )
 
 
 def _combine(base: str, reference: str) -> str:
@@ -121,8 +170,8 @@ class Frontier:
             or (response.outcome == "error" and response.status is None)
         )
         if transient and request.retry < self.limits.max_retries:
-            if request.url.startswith(self.origin + "/") and policy.can_fetch(
-                request.url, AGENT
+            if request.url.startswith(self.origin + "/") and policy_allows(
+                policy, request.url, self.origin
             ):
                 self.pending.appendleft(replace(request, retry=request.retry + 1))
         elif (
@@ -164,6 +213,7 @@ class Frontier:
             self.truncated = True
             return
         hops = parent.redirects + 1 if redirect else 0
+        href = href.partition("#")[0]
         target = href
         try:
             start = parent.url
@@ -180,7 +230,7 @@ class Frontier:
                 decision = "duplicate"
             elif hops > self.limits.max_redirects:
                 decision = "redirect_limit"
-            elif not policy.can_fetch(target, AGENT):
+            elif not policy_allows(policy, target, self.origin):
                 decision = "policy_denied"
             else:
                 decision = "queued"

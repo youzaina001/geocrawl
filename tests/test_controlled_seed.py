@@ -132,6 +132,29 @@ def controlled_site() -> Iterator[Site]:
             thread.join()
 
 
+def _run_crawl_url(
+    url: str, origin: str, runs_dir: Path, *options: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "geocrawl.cli",
+            "crawl",
+            url,
+            "--allow-origin",
+            origin,
+            *options,
+            "--runs-dir",
+            str(runs_dir),
+        ],
+        cwd=REPO,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
 def run_command(
     site: Site, tmp_path: Path, *options: str
 ) -> subprocess.CompletedProcess[str]:
@@ -978,25 +1001,13 @@ def test_encoded_dot_segments_respect_policy_on_file_server(tmp_path: Path) -> N
         try:
             origin = f"http://127.0.0.1:{server.server_port}"
             link_runs = tmp_path / "link-runs"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "geocrawl.cli",
-                    "crawl",
-                    origin + "/index.html",
-                    "--allow-origin",
-                    origin,
-                    "--follow-links",
-                    "--max-requests",
-                    "10",
-                    "--runs-dir",
-                    str(link_runs),
-                ],
-                cwd=REPO,
-                text=True,
-                capture_output=True,
-                timeout=15,
+            result = _run_crawl_url(
+                origin + "/index.html",
+                origin,
+                link_runs,
+                "--follow-links",
+                "--max-requests",
+                "10",
             )
             assert result.returncode == 0, result.stderr
             report = json.loads(result.stdout)
@@ -1024,25 +1035,13 @@ def test_encoded_dot_segments_respect_policy_on_file_server(tmp_path: Path) -> N
 
             served.clear()
             seed_runs = tmp_path / "seed-runs"
-            seed_result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "geocrawl.cli",
-                    "crawl",
-                    origin + "/a/%2e%2e/private.html",
-                    "--allow-origin",
-                    origin,
-                    "--follow-links",
-                    "--max-requests",
-                    "4",
-                    "--runs-dir",
-                    str(seed_runs),
-                ],
-                cwd=REPO,
-                text=True,
-                capture_output=True,
-                timeout=15,
+            seed_result = _run_crawl_url(
+                origin + "/a/%2e%2e/private.html",
+                origin,
+                seed_runs,
+                "--follow-links",
+                "--max-requests",
+                "4",
             )
             assert seed_result.returncode == 0, seed_result.stderr
             assert json.loads(seed_result.stdout)["stop_reason"] == "policy_denied"
@@ -1129,14 +1128,180 @@ def test_redirect_without_location_does_not_truncate_or_invent_target(
         assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
 
 
+@pytest.mark.parametrize(
+    ("location", "expected_outcome"),
+    [
+        (None, "missing_location"),
+        ("", "missing_location"),
+        ("/other", "redirect"),
+    ],
+)
 def test_policy_redirect_without_location_keeps_policy_redirect_stop(
-    site: Site, tmp_path: Path
+    site: Site, tmp_path: Path, location: str | None, expected_outcome: str
 ) -> None:
     site.policy_status = 302
-    site.redirects["/robots.txt"] = None
+    site.redirects["/robots.txt"] = location
     result = run_command(site, tmp_path)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert site.paths == ["/robots.txt"]
     assert report["stop_reason"] == "policy_redirect"
     assert report["policy_status"] == 302
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT kind, http_status, outcome FROM attempts ORDER BY number"
+        ).fetchall() == [("policy", 302, expected_outcome)]
+
+
+def test_malformed_links_and_redirects_drop_fragments(
+    site: Site, tmp_path: Path
+) -> None:
+    site.pages["/seed"] = (
+        b'<a href="http://[bad#part">bad_scheme</a>'
+        b'<a href="/rel-bad-base">bad_base</a>'
+        b'<a href="sub\\bad#frag2">bad_backslash</a>'
+        b'<a href="/jump">jump</a>'
+    )
+    site.pages["/rel-bad-base"] = (
+        b'<base href="http://[bad#bfrag"><a href="rel#rfrag">rel</a>'
+    )
+    site.redirects["/jump"] = "http://[bad#secret"
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "8")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed", "/rel-bad-base", "/jump"]
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        rows = db.execute(
+            "SELECT kind, target, decision FROM discoveries ORDER BY number"
+        ).fetchall()
+    assert all("#" not in target for _, target, _ in rows), rows
+    assert rows == [
+        ("link", "http://[bad", "invalid_url"),
+        ("link", site.origin + "/rel-bad-base", "queued"),
+        ("link", site.origin + "/sub\\bad", "invalid_url"),
+        ("link", site.origin + "/jump", "queued"),
+        ("link", "rel", "invalid_url"),
+        ("redirect", "http://[bad", "invalid_url"),
+    ]
+
+
+def test_encoded_separators_and_collapsed_slashes_respect_policy_on_file_server(
+    tmp_path: Path,
+) -> None:
+    docroot = tmp_path / "site"
+    (docroot / "dir").mkdir(parents=True)
+    (docroot / "secret").mkdir(parents=True)
+    (docroot / "robots.txt").write_text(
+        "User-agent: *\n"
+        "Disallow: /private.html\n"
+        "Disallow: /dir/secret.html\n"
+        "Disallow: /secret/\n"
+        "Disallow: /exact$\n",
+        encoding="utf-8",
+    )
+    denied_links = [
+        "/a%2F..%2Fprivate.html",
+        "/a%2f..%2fprivate.html",
+        "/a%2F%2e%2e%2Fprivate.html",
+        "/%2Fprivate.html",
+        "/a/b//..%2f..%2fprivate.html",
+        "/dir%2Fsecret.html",
+        "/dir//secret.html",
+        "/secret/sub%2F..",
+        "/exact/sub%2F..",
+        "/exact%2F",
+    ]
+    (docroot / "index.html").write_text(
+        "".join(f'<a href="{href}">{i}</a>' for i, href in enumerate(denied_links))
+        + '<a href="/ok.html">ok</a>',
+        encoding="utf-8",
+    )
+    (docroot / "private.html").write_text("<p>secret</p>", encoding="utf-8")
+    (docroot / "dir" / "secret.html").write_text("<p>dirsecret</p>", encoding="utf-8")
+    (docroot / "secret" / "index.html").write_text("<p>secidx</p>", encoding="utf-8")
+    (docroot / "exact").write_text("<p>exact</p>", encoding="utf-8")
+    (docroot / "ok.html").write_text("<p>ok</p>", encoding="utf-8")
+
+    served: list[tuple[str, int]] = []
+
+    class RecordingHandler(SimpleHTTPRequestHandler):
+        def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+            served.append((self.path, int(code)))
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    handler = partial(RecordingHandler, directory=str(docroot))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            link_runs = tmp_path / "link-runs"
+            result = _run_crawl_url(
+                origin + "/index.html",
+                origin,
+                link_runs,
+                "--follow-links",
+                "--max-requests",
+                "16",
+            )
+            assert result.returncode == 0, result.stderr
+            report = json.loads(result.stdout)
+            assert served == [
+                ("/robots.txt", 200),
+                ("/index.html", 200),
+                ("/ok.html", 200),
+            ]
+            with duckdb.connect(
+                link_runs / report["run_id"] / "crawl.duckdb", read_only=True
+            ) as db:
+                assert db.execute(
+                    "SELECT target, decision FROM discoveries ORDER BY number"
+                ).fetchall() == [
+                    (origin + href, "policy_denied") for href in denied_links
+                ] + [(origin + "/ok.html", "queued")]
+
+            for i, seed_path in enumerate(
+                ("/a%2F..%2Fprivate.html", "/%2Fprivate.html", "/dir//secret.html")
+            ):
+                served.clear()
+                seed_result = _run_crawl_url(
+                    origin + seed_path,
+                    origin,
+                    tmp_path / f"seed-runs-{i}",
+                    "--follow-links",
+                    "--max-requests",
+                    "4",
+                )
+                assert seed_result.returncode == 0, seed_result.stderr
+                assert json.loads(seed_result.stdout)["stop_reason"] == "policy_denied"
+                assert served == [("/robots.txt", 200)]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_encoded_separator_redirect_is_policy_denied(
+    site: Site, tmp_path: Path
+) -> None:
+    site.policy = b"User-agent: *\nDisallow: /private.html\n"
+    site.pages["/seed"] = b'<a href="/jump">jump</a>'
+    site.redirects["/jump"] = "/a%2F..%2Fprivate.html"
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "6")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/jump"]
+    report = json.loads(result.stdout)
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT kind, target, decision FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            ("link", site.origin + "/jump", "queued"),
+            ("redirect", site.origin + "/a%2F..%2Fprivate.html", "policy_denied"),
+        ]
