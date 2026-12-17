@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import NamedTuple
-from urllib.parse import urljoin
+from urllib.parse import urlsplit
 
 from protego import Protego
 
@@ -20,20 +20,43 @@ def resolve_url(url: str, origin: str) -> str:
         return url
     if not url.isascii() or not url.isprintable() or " " in url or "\\" in url:
         raise ValueError("Use a URL encoded address")
-    if "/." not in url:
-        return url
-    # Only literal dot segments change. Escapes, empty segments and queries matter.
     path, marker, query = url[len(origin) :].partition("?")
-    resolved: list[str] = []
-    for segment in path[1:].split("/"):
-        if segment == "..":
-            if resolved:
-                resolved.pop()
-        elif segment != ".":
-            resolved.append(segment)
-    if path.endswith(("/.", "/..")):
-        resolved.append("")
-    return origin + "/" + "/".join(resolved) + marker + query
+    if "/." in path:
+        # Only literal dot segments change. Escapes, empty segments and queries matter.
+        resolved: list[str] = []
+        for segment in path[1:].split("/"):
+            if segment == "..":
+                if resolved:
+                    resolved.pop()
+            elif segment != ".":
+                resolved.append(segment)
+        if path.endswith(("/.", "/..")):
+            resolved.append("")
+        path = "/".join(resolved)
+    # The controlled server treats multiple leading slashes as one.
+    return origin + "/" + path.lstrip("/") + marker + query
+
+
+def _combine(base: str, reference: str) -> str:
+    """Keep empty segments and explicit empty queries that urljoin would drop."""
+    reference = reference.partition("#")[0]
+    if not reference:
+        return base
+    scheme = urlsplit(reference).scheme
+    if scheme:
+        return scheme + ":" + reference.partition(":")[2]
+
+    parent = urlsplit(base)
+    if reference.startswith("//"):
+        return parent.scheme + ":" + reference
+    if not parent.netloc:
+        raise ValueError("Expected a base URL with a host")
+    if reference.startswith("?"):
+        return base.partition("?")[0] + reference
+    if not reference.startswith("/"):
+        directory = parent.path.rpartition("/")[0]
+        reference = directory + "/" + reference
+    return f"{parent.scheme}://{parent.netloc}{reference}"
 
 
 @dataclass(frozen=True)
@@ -132,7 +155,10 @@ class Frontier:
         hops = parent.redirects + 1 if redirect else 0
         target = href
         try:
-            target = urljoin(urljoin(parent.url, base), href).partition("#")[0]
+            start = parent.url
+            if base and not urlsplit(href).scheme:
+                start = resolve_url(_combine(start, base), self.origin)
+            target = _combine(start, href)
             target = resolve_url(target, self.origin)
         except ValueError:
             decision = "invalid_url"

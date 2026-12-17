@@ -238,6 +238,29 @@ def test_links_use_hidden_base_and_ignore_inert_content(
     ]
 
 
+def test_valueless_href_keeps_the_first_base_and_both_parents(
+    site: Site, tmp_path: Path
+) -> None:
+    site.pages = {
+        "/seed": b'<a href="left">L</a><a href="right">R</a>',
+        "/left": b'<base href="/shared"><a>no link</a><a href>shared</a>',
+        "/right": b'<base href><base href="/wrong/"><a href="shared">same</a>',
+    }
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "8")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/left", "/right", "/shared"]
+    with duckdb.connect(
+        tmp_path / json.loads(result.stdout)["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT parent, decision FROM discoveries WHERE target = ? ORDER BY number",
+            [site.origin + "/shared"],
+        ).fetchall() == [
+            (site.origin + "/left", "queued"),
+            (site.origin + "/right", "duplicate"),
+        ]
+
+
 def test_links_and_redirects_enforce_origin_policy_and_hop_limit(
     site: Site, tmp_path: Path
 ) -> None:
@@ -297,11 +320,13 @@ def test_absolute_targets_use_the_same_path_for_policy_and_fetch(
     site.policy = b"User-agent: *\nDisallow: /private\n"
     site.pages["/seed"] = (
         f'<a href="{site.origin}/a/../private">denied</a>'
+        '<a href="/a/..//private">same denied page</a>'
         '<a href="/jump">redirect</a><a href="/shared">shared</a>'
         f'<a href="{site.origin}/./shared#top">same</a>'
+        f'<a href="{site.origin}//shared">same server path</a>'
         f'<a href="{site.origin}/a/../b//%2F?q=/../">encoded</a>'
     ).encode()
-    site.redirects["/jump"] = site.origin + "/a/../../private"
+    site.redirects["/jump"] = site.origin + "/a/../..//private"
     result = run_command(site, tmp_path, "--follow-links", "--max-requests", "10")
     assert result.returncode == 0, result.stderr
     assert site.paths == ["/robots.txt", "/seed", "/jump", "/shared", "/b//%2F?q=/../"]
@@ -312,23 +337,64 @@ def test_absolute_targets_use_the_same_path_for_policy_and_fetch(
             "SELECT kind, target, decision FROM discoveries ORDER BY number"
         ).fetchall() == [
             ("link", site.origin + "/private", "policy_denied"),
+            ("link", site.origin + "/private", "policy_denied"),
             ("link", site.origin + "/jump", "queued"),
             ("link", site.origin + "/shared", "queued"),
+            ("link", site.origin + "/shared", "duplicate"),
             ("link", site.origin + "/shared", "duplicate"),
             ("link", site.origin + "/b//%2F?q=/../", "queued"),
             ("redirect", site.origin + "/private", "policy_denied"),
         ]
 
 
+@pytest.mark.parametrize("path", ["/a/../private", "/a/..//private", "//private"])
 def test_seed_policy_checks_the_resolved_path(
-    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str], path: str
 ) -> None:
     site.policy = b"User-agent: *\nDisallow: /private\n"
     args = crawl(site, tmp_path)
-    args[1] = site.origin + "/a/../private"
+    args[1] = site.origin + path
     assert main(args) == 0
     assert site.paths == ["/robots.txt"]
     assert json.loads(capsys.readouterr().out)["stop_reason"] == "policy_denied"
+
+
+def test_links_and_redirects_preserve_empty_segments_and_queries(
+    site: Site, tmp_path: Path
+) -> None:
+    site.policy = b"User-agent: *\nDisallow: /next?$\n"
+    site.pages["/seed"] = (
+        b'<base href="/index?old">'
+        b'<a href="a//b">first</a><a href="/a//b">same</a>'
+        b'<a href="bad path/../wrong">invalid</a>'
+        b'<a href="/next?">denied</a><a href="/jump?q=1">jump</a>'
+    )
+    site.redirects["/jump?q=1"] = "?"
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "8")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/a//b", "/jump?q=1", "/jump?"]
+    with duckdb.connect(
+        tmp_path / json.loads(result.stdout)["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT target, decision FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            (site.origin + "/a//b", "queued"),
+            (site.origin + "/a//b", "duplicate"),
+            (site.origin + "/bad path/../wrong", "invalid_url"),
+            (site.origin + "/next?", "policy_denied"),
+            (site.origin + "/jump?q=1", "queued"),
+            (site.origin + "/jump?", "queued"),
+        ]
+
+
+def test_absolute_link_ignores_malformed_base(site: Site, tmp_path: Path) -> None:
+    site.pages["/seed"] = (
+        f'<base href="http://[bad"><a href="{site.origin}/good">go</a>'
+    ).encode()
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "3")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == ["/robots.txt", "/seed", "/good"]
 
 
 def test_root_query_seed_uses_the_approved_path(

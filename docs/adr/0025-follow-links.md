@@ -36,13 +36,20 @@ The crawler reads complete `text/html` pages as UTF-8. It follows anchors
 in the document, including hidden links and links for screen readers.
 Markup inside a script or template produces no links. Relative links use
 the first preceding HTML base with an `href`, even when hidden, or the page
-URL if there is no such base.
+URL if there is no such base. An `href` without a value counts as an empty
+reference. An anchor without `href` produces no discovery. An absolute link
+still works when the page declares a malformed base.
 
 The seed, links and redirects use the same path for policy checks and
 requests. GeoCrawl resolves literal dot segments such as `/a/../private`
-to `/private`. A query on the origin alone uses the root path `/`.
-It drops link fragments, keeps queries and compares the resulting encoded
-URLs exactly. Each observation keeps its parent and timestamp. The first
+to `/private`. Once the origin is known, repeated leading slashes in the
+path become one to match the controlled server. Interior slashes stay
+intact, so `a//b` and `a/b` can lead to different pages.
+
+A query on the origin alone uses the root path `/`. GeoCrawl drops link
+fragments and keeps an explicit empty query, so `/next?` and `/next`
+remain distinct. It compares the resulting encoded URLs exactly.
+Each observation keeps its parent and timestamp. The first
 eligible discovery enters the queue. Later references to that URL remain
 visible as duplicates. Pages run in discovery order.
 

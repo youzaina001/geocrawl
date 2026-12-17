@@ -174,12 +174,17 @@ def page_links(html: str) -> Iterator[tuple[str, str]]:
     # The prose walker skips hidden elements that can still set a base or link.
     base = None
     for node in root.traverse():
-        if node.tag == "base" and base is None:
-            base = node.attributes.get("href")
-        elif node.tag == "a":
-            href = node.attributes.get("href")
-            if href is not None:
-                yield base or "", href
+        if node.tag not in ("base", "a"):
+            continue
+        attrs = node.attributes
+        if "href" not in attrs:
+            continue
+        # Lexbor uses None for a present href with no value.
+        href = attrs["href"] or ""
+        if node.tag == "a":
+            yield base or "", href
+        elif base is None:
+            base = href
 
 
 def _is_standalone_strong(node: LexborNode, container: LexborNode) -> bool:
