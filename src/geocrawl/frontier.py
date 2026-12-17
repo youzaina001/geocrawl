@@ -9,7 +9,11 @@ from urllib.parse import urlsplit
 from protego import Protego
 
 from geocrawl.extract import page_links
-from geocrawl.fetch import AGENT, Response
+from geocrawl.fetch import AGENT, REDIRECT_STATUSES, Response
+
+
+_SINGLE_DOT = frozenset({".", "%2e"})
+_DOUBLE_DOT = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
 
 
 def resolve_url(url: str, origin: str) -> str:
@@ -21,16 +25,22 @@ def resolve_url(url: str, origin: str) -> str:
     if not url.isascii() or not url.isprintable() or " " in url or "\\" in url:
         raise ValueError("Use a URL encoded address")
     path, marker, query = url[len(origin) :].partition("?")
-    if "/." in path:
-        # Only literal dot segments change. Escapes, empty segments and queries matter.
+    if "/." in path or "/%2e" in path or "/%2E" in path:
+        # Literal and %2e dot segments resolve; other escapes, empty segments and queries stay intact.
         resolved: list[str] = []
+        last_dot = False
         for segment in path[1:].split("/"):
-            if segment == "..":
+            folded = segment.lower() if len(segment) <= 6 else ""
+            if folded in _DOUBLE_DOT:
                 if resolved:
                     resolved.pop()
-            elif segment != ".":
+                last_dot = True
+            elif folded in _SINGLE_DOT:
+                last_dot = True
+            else:
                 resolved.append(segment)
-        if path.endswith(("/.", "/..")):
+                last_dot = False
+        if last_dot:
             resolved.append("")
         path = "/".join(resolved)
     # The controlled server treats multiple leading slashes as one.
@@ -116,8 +126,9 @@ class Frontier:
             ):
                 self.pending.appendleft(replace(request, retry=request.retry + 1))
         elif (
-            response.status in (301, 302, 303, 307, 308)
+            response.status in REDIRECT_STATUSES
             and response.outcome == "redirect"
+            and response.location.strip()
         ):
             self._discover(request, response.location, policy, redirect=True)
         elif response.is_html:
@@ -163,9 +174,7 @@ class Frontier:
         except ValueError:
             decision = "invalid_url"
         else:
-            if redirect and not href:
-                decision = "missing_location"
-            elif not target.startswith(self.origin + "/"):
+            if not target.startswith(self.origin + "/"):
                 decision = "outside_origin"
             elif target in self.seen:
                 decision = "duplicate"

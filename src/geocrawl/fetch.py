@@ -9,6 +9,7 @@ from http.client import HTTPConnection, HTTPException
 from types import FrameType
 
 AGENT = "GeoCrawl"
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 class DeadlineExpired(BaseException):
@@ -53,10 +54,11 @@ def fetch(port: int, target: str, limit: int, timeout: float) -> Response:
         with connection.getresponse() as response:
             status = response.status
             if 300 <= status < 400:
-                return Response(
-                    status, "redirect", location=response.getheader("Location") or ""
-                )
-            if not 200 <= status < 300:
+                location = response.getheader("Location") or ""
+                if status in REDIRECT_STATUSES and not location.strip():
+                    return Response(status, "missing_location")
+                return Response(status, "redirect", location=location)
+            if status != 200:
                 return Response(status, "error")
             length = response.length
             if length is not None and length > limit:

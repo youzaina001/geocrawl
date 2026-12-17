@@ -10,7 +10,12 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import (
+    BaseHTTPRequestHandler,
+    SimpleHTTPRequestHandler,
+    ThreadingHTTPServer,
+)
 from pathlib import Path
 from threading import Event, Thread, current_thread, main_thread
 from unittest.mock import patch
@@ -32,8 +37,9 @@ class Site:
     policy_status: int = 200
     page_status: int = 200
     pages: dict[str, bytes] = field(default_factory=dict)
+    statuses: dict[str, int] = field(default_factory=dict)
     content_types: dict[str, str] = field(default_factory=dict)
-    redirects: dict[str, str] = field(default_factory=dict)
+    redirects: dict[str, str | None] = field(default_factory=dict)
     failures: dict[str, int] = field(default_factory=dict)
     interrupt_seed: str = ""
     delay: str = ""
@@ -63,8 +69,12 @@ def controlled_site() -> Iterator[Site]:
                 if policy
                 else controlled.pages.get(self.path, b"Hello")
             )
-            code = controlled.policy_status if policy else controlled.page_status
-            if self.path in controlled.redirects:
+            code = (
+                controlled.policy_status
+                if policy
+                else controlled.statuses.get(self.path, controlled.page_status)
+            )
+            if self.path in controlled.redirects and not 300 <= code < 400:
                 code = 302
             if controlled.failures.get(self.path, 0) > 0:
                 controlled.failures[self.path] -= 1
@@ -89,9 +99,11 @@ def controlled_site() -> Iterator[Site]:
                     self.connection.close()
                 return
             if 300 <= code < 400:
-                self.send_header(
-                    "Location", controlled.redirects.get(self.path, "/unexpected")
-                )
+                location = controlled.redirects.get(self.path, "/unexpected")
+                if location is not None:
+                    self.send_header("Location", location)
+            if code == 206 and body:
+                self.send_header("Content-Range", f"bytes 0-{len(body) - 1}/200")
             self.send_header("Content-Length", str(len(body)))
             self.send_header(
                 "Content-Type",
@@ -804,3 +816,327 @@ def test_interruption_preserves_attempt_and_host_reservations(
             "SELECT kind, outcome, next_eligible_at > reserved_at FROM attempts ORDER BY number"
         ).fetchall() == [("policy", "allowed", True), ("seed", "reserved", True)]
         assert db.execute("SELECT finished_at FROM run").fetchone() == (None,)
+
+
+def test_partial_206_html_does_not_produce_links_or_retry(
+    site: Site, tmp_path: Path
+) -> None:
+    seed_dir = tmp_path / "seed-206"
+    site.pages = {"/seed": b'<a href="/next">partial</a>'}
+    site.statuses = {"/seed": 206}
+    result = run_command(
+        site, seed_dir, "--follow-links", "--max-requests", "4", "--max-retries", "1"
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed"]
+    assert report["stop_reason"] == "queue_empty"
+    assert report["discovery_count"] == 0
+    with duckdb.connect(
+        seed_dir / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT retry, http_status, outcome FROM attempts WHERE kind='seed' ORDER BY number"
+        ).fetchall() == [(0, 206, "error")]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+
+    page_dir = tmp_path / "page-206"
+    site.paths.clear()
+    site.pages = {
+        "/seed": b'<a href="/partial">partial</a>',
+        "/partial": b'<a href="/after">skip</a>',
+    }
+    site.statuses = {"/partial": 206}
+    result = run_command(
+        site, page_dir, "--follow-links", "--max-requests", "6", "--max-retries", "1"
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed", "/partial"]
+    with duckdb.connect(
+        page_dir / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT retry, http_status, outcome FROM attempts WHERE url = ? ORDER BY number",
+            [site.origin + "/partial"],
+        ).fetchall() == [(0, 206, "error")]
+
+    policy_dir = tmp_path / "policy-206"
+    site.paths.clear()
+    site.statuses.clear()
+    site.policy_status = 206
+    result = run_command(site, policy_dir)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt"]
+    assert report["stop_reason"] == "policy_error"
+    assert report["policy_status"] == 206
+
+
+@pytest.mark.parametrize(
+    ("html", "expected_paths"),
+    [
+        pytest.param(
+            (
+                b'<svg><base href="/wrong/"/></svg>'
+                b'<math><base href="/math-wrong/"/></math>'
+                b'<svg><a href="/svg-only">S</a></svg>'
+                b'<math><a href="/math-only">M</a></math>'
+                b'<a href="next">N</a>'
+            ),
+            ["/robots.txt", "/seed", "/next"],
+            id="ignore-foreign-base-and-links",
+        ),
+        pytest.param(
+            b'<svg><base href="/wrong/"/></svg><base href="/right/"/><a href="next">N</a>',
+            ["/robots.txt", "/seed", "/right/next"],
+            id="first-html-base-after-svg",
+        ),
+        pytest.param(
+            (
+                b'<svg><foreignObject><base href="/fo/"/><a href="inside">I</a>'
+                b'</foreignObject></svg><a href="after">A</a>'
+            ),
+            ["/robots.txt", "/seed", "/fo/inside", "/fo/after"],
+            id="svg-foreignobject-html-integration",
+        ),
+        pytest.param(
+            b'<svg><foreignObject><svg><base href="/nested/"/></svg></foreignObject></svg><a href="next">N</a>',
+            ["/robots.txt", "/seed", "/next"],
+            id="nested-svg-inside-foreignobject",
+        ),
+        pytest.param(
+            (
+                b'<math><annotation-xml><base href="/noenc/"/></annotation-xml>'
+                b'<annotation-xml encoding="text/html"><base href="/ann/"/></annotation-xml>'
+                b'</math><a href="next">N</a>'
+            ),
+            ["/robots.txt", "/seed", "/ann/next"],
+            id="math-annotation-xml-encoding",
+        ),
+        pytest.param(
+            (
+                b'<math><mtext><mglyph><base href="/mglyph/"/></mglyph>'
+                b'<base href="/mtext/"/></mtext></math><a href="next">N</a>'
+            ),
+            ["/robots.txt", "/seed", "/mtext/next"],
+            id="math-mtext-integration-vs-mglyph",
+        ),
+    ],
+)
+def test_foreign_svg_and_math_elements_respect_html_namespace(
+    site: Site, tmp_path: Path, html: bytes, expected_paths: list[str]
+) -> None:
+    site.pages = {"/seed": html}
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "10")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == expected_paths
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT target, decision FROM discoveries ORDER BY number"
+        ).fetchall() == [(site.origin + path, "queued") for path in expected_paths[2:]]
+
+
+def test_encoded_dot_segments_respect_policy_on_file_server(tmp_path: Path) -> None:
+    docroot = tmp_path / "site"
+    (docroot / "sub").mkdir(parents=True)
+    (docroot / "robots.txt").write_text(
+        "User-agent: *\nDisallow: /private.html\n", encoding="utf-8"
+    )
+    (docroot / "index.html").write_text(
+        '<a href="/a/%2e%2e/private.html">enc1</a>'
+        '<a href="/a/.%2e/private.html">enc2</a>'
+        '<a href="/a/%2e./private.html">enc3</a>'
+        '<a href="/a/%2E%2E/private.html">enc4</a>'
+        '<a href="/%2e/private.html">enc5</a>'
+        '<a href="/sub/page.html">sub</a>'
+        '<a href="/next.html">next</a>',
+        encoding="utf-8",
+    )
+    (docroot / "sub" / "page.html").write_text(
+        '<a href="%2e%2e/private.html">rel</a>', encoding="utf-8"
+    )
+    (docroot / "next.html").write_text("<p>ok</p>", encoding="utf-8")
+    (docroot / "private.html").write_text("<p>secret</p>", encoding="utf-8")
+
+    served: list[tuple[str, int]] = []
+
+    class RecordingHandler(SimpleHTTPRequestHandler):
+        def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+            served.append((self.path, int(code)))
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    handler = partial(RecordingHandler, directory=str(docroot))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            link_runs = tmp_path / "link-runs"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "geocrawl.cli",
+                    "crawl",
+                    origin + "/index.html",
+                    "--allow-origin",
+                    origin,
+                    "--follow-links",
+                    "--max-requests",
+                    "10",
+                    "--runs-dir",
+                    str(link_runs),
+                ],
+                cwd=REPO,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            assert result.returncode == 0, result.stderr
+            report = json.loads(result.stdout)
+            assert served == [
+                ("/robots.txt", 200),
+                ("/index.html", 200),
+                ("/sub/page.html", 200),
+                ("/next.html", 200),
+            ]
+            with duckdb.connect(
+                link_runs / report["run_id"] / "crawl.duckdb", read_only=True
+            ) as db:
+                assert db.execute(
+                    "SELECT target, decision FROM discoveries ORDER BY number"
+                ).fetchall() == [
+                    (origin + "/private.html", "policy_denied"),
+                    (origin + "/private.html", "policy_denied"),
+                    (origin + "/private.html", "policy_denied"),
+                    (origin + "/private.html", "policy_denied"),
+                    (origin + "/private.html", "policy_denied"),
+                    (origin + "/sub/page.html", "queued"),
+                    (origin + "/next.html", "queued"),
+                    (origin + "/private.html", "policy_denied"),
+                ]
+
+            served.clear()
+            seed_runs = tmp_path / "seed-runs"
+            seed_result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "geocrawl.cli",
+                    "crawl",
+                    origin + "/a/%2e%2e/private.html",
+                    "--allow-origin",
+                    origin,
+                    "--follow-links",
+                    "--max-requests",
+                    "4",
+                    "--runs-dir",
+                    str(seed_runs),
+                ],
+                cwd=REPO,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            assert seed_result.returncode == 0, seed_result.stderr
+            assert json.loads(seed_result.stdout)["stop_reason"] == "policy_denied"
+            assert served == [("/robots.txt", 200)]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_encoded_dot_segments_preserve_trailing_slash_redirects_and_other_escapes(
+    site: Site, tmp_path: Path
+) -> None:
+    site.policy = b"User-agent: *\nDisallow: /private\n"
+    site.pages["/seed"] = (
+        b'<a href="/jump">jump</a>'
+        b'<a href="/a/b/%2e%2e">up2</a>'
+        b'<a href="/a/%2e">dot1</a>'
+        b'<a href="/a/%2e%2e?q=1">rootq</a>'
+        b'<a href="/a/b/..%2e">literal</a>'
+        b'<a href="/b//%2F?q=/../">slash</a>'
+        b'<a href="/a//b">empty</a>'
+    )
+    site.redirects["/jump"] = "/a/%2e%2e/private"
+    result = run_command(site, tmp_path, "--follow-links", "--max-requests", "12")
+    assert result.returncode == 0, result.stderr
+    assert site.paths == [
+        "/robots.txt",
+        "/seed",
+        "/jump",
+        "/a/",
+        "/?q=1",
+        "/a/b/..%2e",
+        "/b//%2F?q=/../",
+        "/a//b",
+    ]
+    report = json.loads(result.stdout)
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT kind, target, decision FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            ("link", site.origin + "/jump", "queued"),
+            ("link", site.origin + "/a/", "queued"),
+            ("link", site.origin + "/a/", "duplicate"),
+            ("link", site.origin + "/?q=1", "queued"),
+            ("link", site.origin + "/a/b/..%2e", "queued"),
+            ("link", site.origin + "/b//%2F?q=/../", "queued"),
+            ("link", site.origin + "/a//b", "queued"),
+            ("redirect", site.origin + "/private", "policy_denied"),
+        ]
+
+
+@pytest.mark.parametrize("location", [None, ""])
+@pytest.mark.parametrize("cap", [0, 5])
+def test_redirect_without_location_does_not_truncate_or_invent_target(
+    site: Site, tmp_path: Path, location: str | None, cap: int
+) -> None:
+    site.redirects["/seed"] = location
+    result = run_command(
+        site,
+        tmp_path,
+        "--follow-links",
+        "--max-requests",
+        "4",
+        "--max-discoveries",
+        str(cap),
+        "--max-retries",
+        "1",
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt", "/seed"]
+    assert report["stop_reason"] == "queue_empty"
+    assert report["discovery_count"] == 0
+    assert report["discovery_truncated"] is False
+    assert report["remaining_count"] == 0
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT retry, http_status, outcome FROM attempts WHERE kind='seed' ORDER BY number"
+        ).fetchall() == [(0, 302, "missing_location")]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+
+
+def test_policy_redirect_without_location_keeps_policy_redirect_stop(
+    site: Site, tmp_path: Path
+) -> None:
+    site.policy_status = 302
+    site.redirects["/robots.txt"] = None
+    result = run_command(site, tmp_path)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert site.paths == ["/robots.txt"]
+    assert report["stop_reason"] == "policy_redirect"
+    assert report["policy_status"] == 302

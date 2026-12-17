@@ -24,6 +24,8 @@ def _policy(response: Response, seed: str) -> tuple[str, float, Protego | None]:
     status, outcome, body = response.status, response.outcome, response.body
     if status == 404:
         return "missing", HOST_DELAY, None
+    if outcome == "missing_location":
+        return "redirect", HOST_DELAY, None
     if outcome != "complete":
         return outcome, HOST_DELAY, None
     if status != 200:

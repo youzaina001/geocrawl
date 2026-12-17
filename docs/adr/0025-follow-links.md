@@ -32,19 +32,22 @@ fetches one fresh policy for this run. Every page, redirect target and
 retry must pass the same origin and policy rules. Policy redirects stop
 the run. No other site receives a policy lookup.
 
-The crawler reads complete `text/html` pages as UTF-8. It follows anchors
-in the document, including hidden links and links for screen readers.
-Markup inside a script or template produces no links. Relative links use
-the first preceding HTML base with an `href`, even when hidden, or the page
-URL if there is no such base. An `href` without a value counts as an empty
-reference. An anchor without `href` produces no discovery. An absolute link
-still works when the page declares a malformed base.
+The crawler reads complete HTTP 200 `text/html` pages as UTF-8. Other 2xx
+statuses, including 206 partial content, record `error` and yield no links or
+retries. It follows HTML anchors in the document, including hidden links and
+links for screen readers. Markup inside a script, template, or foreign `<svg>`
+or `<math>` elements outside HTML integration points produces no links or base.
+Relative links use the first preceding HTML base with an `href`, even when
+hidden, or the page URL if there is no such base. An `href` without a value
+counts as an empty reference. An anchor without `href` produces no discovery. An
+absolute link still works when the page declares a malformed base.
 
 The seed, links and redirects use the same path for policy checks and
-requests. GeoCrawl resolves literal dot segments such as `/a/../private`
-to `/private`. Once the origin is known, repeated leading slashes in the
-path become one to match the controlled server. Interior slashes stay
-intact, so `a//b` and `a/b` can lead to different pages.
+requests. GeoCrawl resolves literal and percent-encoded dot segments such as
+`/a/../private` and `/a/%2e%2e/private` to `/private`. Once the origin is
+known, repeated leading slashes in the path become one to match the controlled
+server. Interior slashes stay intact, so `a//b` and `a/b` can lead to different
+pages.
 
 A query on the origin alone uses the root path `/`. GeoCrawl drops link
 fragments and keeps an explicit empty query, so `/next?` and `/next`
@@ -63,11 +66,17 @@ visible as duplicates. Pages run in discovery order.
 | `--timeout` | 5 seconds | Above zero through 300 seconds for the run |
 
 A truncated body or a connection reset during a successful response leaves
-the HTTP status intact and records `incomplete`. Retries go first and
-retain the redirect depth. Each request after the policy waits at least
-100 ms or the longer site delay. A single deadline
-covers waiting, network activity, policy evaluation and link discovery.
-Saving results may finish later.
+the HTTP status intact and records `incomplete`. A redirect status (`301`,
+`302`, `303`, `307`, `308`) without a `Location` header records
+`missing_location` on the attempt and produces no discovery or retry. Retries go
+first and retain the redirect depth. Each request after the policy waits at
+least 100 ms or the longer site delay. A single deadline covers waiting,
+network activity, policy evaluation and link discovery. Observation count is
+bounded by `--max-discoveries` and each response body is bounded by
+`--max-bytes`, while aggregate storage for repeated expanded target URLs across
+accepted discoveries stays bounded only by those limits and the run deadline; a
+dedicated discovery-storage byte cap is deferred to larger-scale persistence
+work. Saving results may finish later.
 
 ## Inspect the private record
 
