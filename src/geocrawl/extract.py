@@ -166,6 +166,63 @@ def _walk(root: LexborNode, skip_tags: frozenset[str]) -> Iterator[tuple[str, Le
         pending.extend(("node", child, "") for child in reversed(_children(node)))
 
 
+_SVG_HTML_INTEGRATION_TAGS = frozenset({"foreignObject", "desc", "title"})
+_MATH_TEXT_INTEGRATION_TAGS = frozenset({"mi", "mo", "mn", "ms", "mtext"})
+_MATH_HTML_ENCODINGS = frozenset({"text/html", "application/xhtml+xml"})
+
+
+def _element_namespace(node: LexborNode, tag: str, context: str) -> tuple[str, str]:
+    """Return ``(node_namespace, child_context)`` per HTML tree-building rules."""
+    if context == "html" or (
+        context == "math_text" and tag not in ("mglyph", "malignmark")
+    ):
+        if tag in ("svg", "math"):
+            return tag, tag
+        return "html", "html"
+    if context == "svg":
+        return "svg", ("html" if tag in _SVG_HTML_INTEGRATION_TAGS else "svg")
+    if context == "math_annotation" and tag == "svg":
+        return "svg", "svg"
+    if tag in _MATH_TEXT_INTEGRATION_TAGS:
+        return "math", "math_text"
+    if tag == "annotation-xml":
+        encoding = (node.attributes.get("encoding") or "").lower()
+        return "math", (
+            "html" if encoding in _MATH_HTML_ENCODINGS else "math_annotation"
+        )
+    return "math", "math"
+
+
+def page_links(html: str) -> Iterator[tuple[str, str]]:
+    """Yield the declared base and each HTML anchor reference in document order."""
+    root = _parse(html).root
+    if root is None:
+        return
+    # The prose walker skips hidden elements that can still set a base or link.
+    base = None
+    stack: list[tuple[LexborNode, str]] = [(root, "html")]
+    while stack:
+        node, context = stack.pop()
+        if not node.is_element_node:
+            continue
+        tag = node.tag or ""
+        node_ns, child_context = _element_namespace(node, tag, context)
+        if node_ns == "html" and tag in ("base", "a"):
+            attrs = node.attributes
+            if "href" in attrs:
+                # Lexbor uses None for a present href with no value.
+                href = attrs["href"] or ""
+                if tag == "a":
+                    yield base or "", href
+                elif base is None:
+                    base = href
+        child = node.last_child
+        while child is not None:
+            if child.is_element_node:
+                stack.append((child, child_context))
+            child = child.prev
+
+
 def _is_standalone_strong(node: LexborNode, container: LexborNode) -> bool:
     """Return True when every ancestor of ``node`` up to ``container`` is a layout container."""
     current = node.parent

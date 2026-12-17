@@ -61,7 +61,7 @@ The Cloudflare AI Crawl Control sample now bundles all 13 archived page pairs,
 so the first comparison released with the explorer is complete. Open work is
 tracked in [GitHub Issues](https://github.com/youzaina001/geocrawl/issues).
 
-To fetch a real page locally, [try the controlled seed](docs/adr/0024-controlled-seed.md).
+Try [one controlled seed](docs/adr/0024-controlled-seed.md) or [follow links locally](docs/adr/0025-follow-links.md).
 
 ## Repository map
 
