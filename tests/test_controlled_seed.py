@@ -557,8 +557,45 @@ def test_stop_explains_cutoff_and_pending_work(
             (site.origin + path,) for path in pending
         ]
         assert db.execute(
-            "SELECT stop_reason, remaining_count FROM run"
-        ).fetchone() == (reason, len(pending))
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status, follow_links FROM run"
+        ).fetchone() == (
+            reason,
+            reason == "discovery_limit",
+            len(pending),
+            count,
+            200,
+            200,
+            True,
+        )
+        assert db.execute(
+            "SELECT number, kind, url, retry, http_status, outcome FROM attempts ORDER BY number"
+        ).fetchall() == [
+            (1, "policy", site.origin + "/robots.txt", 0, 200, "allowed"),
+            (2, "seed", site.origin + "/seed", 0, 200, "complete"),
+        ] + [
+            (
+                i,
+                "page",
+                site.origin + path,
+                0,
+                200,
+                "timeout" if reason == "time_limit" else "complete",
+            )
+            for i, path in enumerate(paths, 3)
+        ]
+        assert db.execute(
+            "SELECT number, parent, target, kind, decision, redirects, discovered_at IS NOT NULL "
+            "FROM discoveries ORDER BY number"
+        ).fetchall() == [
+            (i, site.origin + "/seed", site.origin + path, "link", "queued", 0, True)
+            for i, path in enumerate(["/a", "/b"][:count], 1)
+        ]
+        assert db.execute(
+            "SELECT number, url, kind, retry, redirects FROM pending ORDER BY number"
+        ).fetchall() == [
+            (i, site.origin + path, "page", 0, 0) for i, path in enumerate(pending, 1)
+        ]
 
 
 def test_external_html_base_cannot_turn_relative_links_into_local_requests(
@@ -667,6 +704,29 @@ def test_policy_stops_before_seed(
     assert report["stop_reason"] == reason
     assert report["http_status"] is None
     assert report["policy_status"] == status
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == report["remaining_count"] == 0
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status FROM run"
+        ).fetchone() == (reason, False, 0, 0, status, None)
+        assert db.execute(
+            "SELECT number, kind, url, retry, http_status, outcome FROM attempts"
+        ).fetchall() == [
+            (
+                1,
+                "policy",
+                site.origin + "/robots.txt",
+                0,
+                status,
+                reason.removeprefix("policy_"),
+            )
+        ]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
 
 
 def test_unapproved_origin_gets_no_traffic(site: Site, tmp_path: Path) -> None:
@@ -713,6 +773,23 @@ def test_seed_limit_and_status(
     assert report["http_status"] == status
     assert report["max_bytes"] == limit
     assert site.arrivals[1] - site.arrivals[0] >= 0.1
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == report["remaining_count"] == 0
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status, follow_links FROM run"
+        ).fetchone() == (reason, False, 0, 0, 200, status, False)
+        assert db.execute(
+            "SELECT kind, http_status, outcome FROM attempts ORDER BY number"
+        ).fetchall() == [
+            ("policy", 200, "allowed"),
+            ("seed", status, reason.removeprefix("seed_")),
+        ]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
 
 
 @pytest.mark.parametrize(
@@ -735,6 +812,24 @@ def test_deadline(
     assert site.paths[-1] == delayed
     assert report["stop_reason"] == reason
     assert report["timeout_seconds"] == 0.3
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == report["remaining_count"] == 0
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status FROM run"
+        ).fetchone() == (reason, False, 0, 0, 200, 200 if delayed == "/seed" else None)
+        assert db.execute(
+            "SELECT kind, http_status, outcome FROM attempts ORDER BY number"
+        ).fetchall() == (
+            [("policy", 200, "timeout")]
+            if delayed == "/robots.txt"
+            else [("policy", 200, "allowed"), ("seed", 200, "timeout")]
+        )
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("kind", ["policy", "seed"])
@@ -759,14 +854,53 @@ def test_deadline_expires_during_reservation(
     report = json.loads(capsys.readouterr().out)
     assert site.paths == ([] if kind == "policy" else ["/robots.txt"])
     assert report["stop_reason"] == "time_limit"
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == 0
+    assert report["remaining_count"] == (2 if kind == "policy" else 1)
     with duckdb.connect(
         tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
     ) as db:
-        assert db.execute("SELECT stop_reason FROM run").fetchone() == ("time_limit",)
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status FROM run"
+        ).fetchone() == (
+            "time_limit",
+            False,
+            2 if kind == "policy" else 1,
+            0,
+            None if kind == "policy" else 200,
+            None,
+        )
         assert db.execute(
             "SELECT outcome, http_status, next_eligible_at > reserved_at FROM attempts WHERE kind = ?",
             [kind],
         ).fetchall() == [("not_dispatched", None, True)]
+        assert db.execute(
+            "SELECT kind, url, retry, http_status, outcome FROM attempts ORDER BY number"
+        ).fetchall() == (
+            []
+            if kind == "policy"
+            else [("policy", site.origin + "/robots.txt", 0, 200, "allowed")]
+        ) + [
+            (
+                kind,
+                site.origin + ("/robots.txt" if kind == "policy" else "/seed"),
+                0,
+                None,
+                "not_dispatched",
+            )
+        ]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute(
+            "SELECT number, url, kind, retry, redirects FROM pending ORDER BY number"
+        ).fetchall() == (
+            [
+                (1, site.origin + "/robots.txt", "policy", 0, 0),
+                (2, site.origin + "/seed", "seed", 0, 0),
+            ]
+            if kind == "policy"
+            else [(1, site.origin + "/seed", "seed", 0, 0)]
+        )
 
 
 def test_deadline_interrupts_policy_evaluation(
@@ -814,6 +948,9 @@ def test_site_delay_persists_when_seed_is_skipped(
     report = json.loads(capsys.readouterr().out)
     assert report["stop_reason"] == reason
     assert report["host_delay_seconds"] == 60
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == 0
+    assert report["remaining_count"] == (1 if reason == "time_limit" else 0)
     with duckdb.connect(
         tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
     ) as db:
@@ -821,6 +958,28 @@ def test_site_delay_persists_when_seed_is_skipped(
         assert db.execute(
             "SELECT next_eligible_at >= reserved_at + INTERVAL 60 SECOND FROM attempts"
         ).fetchall() == [(True,)]
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status FROM run"
+        ).fetchone() == (
+            reason,
+            False,
+            1 if reason == "time_limit" else 0,
+            0,
+            200,
+            None,
+        )
+        assert db.execute(
+            "SELECT kind, http_status, outcome FROM attempts"
+        ).fetchall() == [
+            ("policy", 200, "allowed" if reason == "time_limit" else "denied")
+        ]
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute(
+            "SELECT number, url, kind, retry, redirects FROM pending"
+        ).fetchall() == (
+            [(1, site.origin + "/seed", "seed", 0, 0)] if reason == "time_limit" else []
+        )
     assert site.paths == ["/robots.txt"]
 
 
@@ -1149,12 +1308,19 @@ def test_policy_redirect_without_location_keeps_policy_redirect_stop(
     assert site.paths == ["/robots.txt"]
     assert report["stop_reason"] == "policy_redirect"
     assert report["policy_status"] == 302
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == report["remaining_count"] == 0
     with duckdb.connect(
         tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
     ) as db:
         assert db.execute(
             "SELECT kind, http_status, outcome FROM attempts ORDER BY number"
         ).fetchall() == [("policy", 302, expected_outcome)]
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count FROM run"
+        ).fetchone() == ("policy_redirect", False, 0, 0)
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
 
 
 def test_malformed_links_and_redirects_drop_fragments(
@@ -1330,8 +1496,8 @@ def test_deadline_interrupts_link_enumeration(
         tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
     ) as db:
         assert db.execute(
-            "SELECT discovery_truncated, stop_reason FROM run"
-        ).fetchone() == (True, "time_limit")
+            "SELECT discovery_truncated, stop_reason, remaining_count, discovery_count FROM run"
+        ).fetchone() == (True, "time_limit", 1, 1)
         assert db.execute("SELECT target FROM discoveries").fetchall() == [
             (site.origin + "/known",)
         ]
@@ -1428,12 +1594,19 @@ def test_seed_only_failure_stop_reasons(
     report = json.loads(result.stdout)
     assert report["stop_reason"] == "seed_" + outcome
     assert report["http_status"] == status
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == report["remaining_count"] == 0
     assert site.paths == ["/robots.txt", "/seed"]
     with duckdb.connect(
         tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
     ) as db:
-        assert db.execute("SELECT stop_reason FROM run").fetchone() == (
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count FROM run"
+        ).fetchone() == (
             "seed_" + outcome,
+            False,
+            0,
+            0,
         )
         assert db.execute(
             "SELECT retry, http_status, outcome FROM attempts WHERE kind='seed'"
@@ -1547,3 +1720,69 @@ def test_connection_error_before_status_retries(
             "SELECT retry, http_status, outcome, wait_seconds >= 0.1 FROM attempts WHERE kind='seed' ORDER BY number"
         ).fetchall() == [(0, None, "error", True), (1, 200, "complete", True)]
         assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("kind", ["policy", "seed"])
+def test_deadline_expires_before_reservation(
+    site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    monotonic, sleep = time.monotonic, time.sleep
+    expired = False
+
+    def clock() -> float:
+        nonlocal expired
+        now = monotonic()
+        if current_thread() is main_thread():
+            if expired:
+                return now + 10
+            # For policy, expire after the initial deadline was computed.
+            if kind == "policy":
+                expired = True
+        return now
+
+    def oversleep(seconds: float) -> None:
+        nonlocal expired
+        sleep(seconds)
+        if current_thread() is main_thread():
+            expired = True
+
+    with patch.object(time, "monotonic", clock), patch.object(time, "sleep", oversleep):
+        assert main(crawl(site, tmp_path, "--follow-links")) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert site.paths == ([] if kind == "policy" else ["/robots.txt"])
+    assert report["stop_reason"] == "time_limit"
+    assert report["discovery_truncated"] is False
+    assert report["discovery_count"] == 0
+    assert report["remaining_count"] == (2 if kind == "policy" else 1)
+    with duckdb.connect(
+        tmp_path / report["run_id"] / "crawl.duckdb", read_only=True
+    ) as db:
+        assert db.execute(
+            "SELECT stop_reason, discovery_truncated, remaining_count, discovery_count, "
+            "policy_status, http_status FROM run"
+        ).fetchone() == (
+            "time_limit",
+            False,
+            2 if kind == "policy" else 1,
+            0,
+            None if kind == "policy" else 200,
+            None,
+        )
+        assert db.execute(
+            "SELECT number, kind, url, retry, http_status, outcome FROM attempts"
+        ).fetchall() == (
+            []
+            if kind == "policy"
+            else [(1, "policy", site.origin + "/robots.txt", 0, 200, "allowed")]
+        )
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (0,)
+        assert db.execute(
+            "SELECT number, url, kind, retry, redirects FROM pending ORDER BY number"
+        ).fetchall() == (
+            [
+                (1, site.origin + "/robots.txt", "policy", 0, 0),
+                (2, site.origin + "/seed", "seed", 0, 0),
+            ]
+            if kind == "policy"
+            else [(1, site.origin + "/seed", "seed", 0, 0)]
+        )
