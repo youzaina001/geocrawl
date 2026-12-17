@@ -129,14 +129,44 @@ def _save_attempt(
     db.execute("COMMIT")
 
 
+def decide_stop(
+    *,
+    request_limit_reached: bool,
+    kind: str,
+    outcome: str,
+    follow_links: bool,
+    discovery_truncated: bool,
+    remaining_count: int,
+) -> tuple[str, bool, int]:
+    """Classify the terminal loop state in the order its guards take precedence."""
+    if request_limit_reached:
+        reason = "request_limit"
+    elif outcome == "not_dispatched":
+        reason = "time_limit"
+    elif kind == "policy" and outcome != "allowed":
+        reason = (
+            "policy_redirect" if outcome == "missing_location" else f"policy_{outcome}"
+        )
+    elif not follow_links and kind == "seed":
+        reason = f"seed_{outcome}"
+    elif outcome == "timeout":
+        reason = "time_limit"
+    elif discovery_truncated:
+        reason = "discovery_limit"
+    else:
+        reason = "queue_empty"
+    return reason, discovery_truncated, remaining_count
+
+
 def _finish_run(
     db: duckdb.DuckDBPyConnection,
     frontier: Frontier,
-    reason: str,
+    stop: tuple[str, bool, int],
     policy_status: int | None,
     seed_status: int | None,
     delay: float,
 ) -> str:
+    reason, discovery_truncated, remaining_count = stop
     db.execute("BEGIN TRANSACTION")
     if frontier.pending:
         pending = [
@@ -158,8 +188,8 @@ def _finish_run(
             seed_status,
             delay,
             frontier.count,
-            frontier.truncated,
-            len(frontier.pending),
+            discovery_truncated,
+            remaining_count,
         ],
     )
     db.execute("COMMIT")
@@ -233,30 +263,31 @@ def crawl_seed(
         frontier = Frontier(origin, seed, limits)
         policy = None
         number = 0
-        reason = "queue_empty"
+        # Frontier always seeds policy + seed, so the loop body runs at least
+        # once; this init keeps decide_stop total (queue_empty on a zero-
+        # iteration loop) if that ever changes, matching the original
+        # pre-loop reason = "queue_empty".
+        kind = outcome = ""
         while frontier.pending:
             request = frontier.pending[0]
             kind = request.kind
+            outcome = "not_dispatched"
             target = request.url[len(origin) :]
             limit = POLICY_BYTES if kind == "policy" else max_bytes
             number += 1
             if number > max_requests:
-                reason = "request_limit"
                 break
             wait = 0.0
             if kind != "policy":
                 before = time.monotonic()
                 if delay >= deadline - before:
-                    reason = "time_limit"
                     break
                 time.sleep(delay)
                 wait = time.monotonic() - before
             if time.monotonic() >= deadline:
-                reason = "time_limit"
                 break
             _reserve(db, request, number, delay, wait)
             status = None
-            outcome = "not_dispatched"
             try:
                 with crawl_alarm(deadline) as remaining:
                     if remaining is not None:
@@ -283,23 +314,20 @@ def crawl_seed(
                 db, number, status, outcome, delay, frontier.take_discoveries()
             )
             if outcome == "not_dispatched":
-                reason = "time_limit"
                 break
             if kind == "policy" and outcome != "allowed":
-                reason = (
-                    "policy_redirect"
-                    if outcome == "missing_location"
-                    else f"policy_{outcome}"
-                )
                 frontier.pending.clear()
                 break
             if not follow_links and kind == "seed":
-                reason = f"seed_{outcome}"
                 break
-            if outcome == "timeout":
-                reason = "time_limit"
+            if outcome == "timeout" or frontier.truncated:
                 break
-            if frontier.truncated:
-                reason = "discovery_limit"
-                break
-        return _finish_run(db, frontier, reason, policy_status, seed_status, delay)
+        stop = decide_stop(
+            request_limit_reached=number > max_requests,
+            kind=kind,
+            outcome=outcome,
+            follow_links=follow_links,
+            discovery_truncated=frontier.truncated,
+            remaining_count=len(frontier.pending),
+        )
+        return _finish_run(db, frontier, stop, policy_status, seed_status, delay)
