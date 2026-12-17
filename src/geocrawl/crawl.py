@@ -263,6 +263,11 @@ def crawl_seed(
         frontier = Frontier(origin, seed, limits)
         policy = None
         number = 0
+        # Frontier always seeds policy + seed, so the loop body runs at least
+        # once; this init keeps decide_stop total (queue_empty on a zero-
+        # iteration loop) if that ever changes, matching the original
+        # pre-loop reason = "queue_empty".
+        kind = outcome = ""
         while frontier.pending:
             request = frontier.pending[0]
             kind = request.kind

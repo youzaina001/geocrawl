@@ -1480,7 +1480,7 @@ def test_deadline_interrupts_link_enumeration(
 ) -> None:
     # The stub stands in for the crawl_alarm timer: a real deadline during
     # enumeration raises this same DeadlineExpired, so the patch targets the
-    # crawl.py:270-277 handler under test, not the link parser.
+    # DeadlineExpired handler in crawl_seed, not the link parser.
     def interrupted_links(html: str) -> Iterator[tuple[str, str]]:
         yield "", "/known"
         raise DeadlineExpired
@@ -1504,8 +1504,9 @@ def test_deadline_interrupts_link_enumeration(
         assert db.execute("SELECT url FROM pending").fetchall() == [
             (site.origin + "/known",)
         ]
-        # Pins crawl.py:277: the seed body arrived complete, but interrupted
-        # enumeration overwrites the attempt outcome to "timeout".
+        # Pins the DeadlineExpired handler in crawl_seed: the seed body arrived
+        # complete, but interrupted enumeration overwrites the attempt outcome
+        # to "timeout".
         assert db.execute(
             "SELECT http_status, outcome FROM attempts WHERE kind='seed'"
         ).fetchone() == (200, "timeout")
