@@ -1,0 +1,15 @@
+{
+  "paths": ["/robots.txt", "/index.html", "/next.html"],
+  "run": [["queue_empty", 3, false, 0]],
+  "attempts": [
+    ["{origin}/robots.txt", 0, "allowed", 200],
+    ["{origin}/index.html", 0, "complete", 200],
+    ["{origin}/next.html", 0, "complete", 200]
+  ],
+  "discoveries": [
+    ["{origin}/index.html", "{origin}/next.html", "link", "queued", 0],
+    ["{origin}/index.html", "{origin}/private.html", "link", "policy_denied", 0],
+    ["{origin}/next.html", "{origin}/index.html", "link", "duplicate", 0]
+  ],
+  "pending": []
+}
