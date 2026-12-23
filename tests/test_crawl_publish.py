@@ -795,13 +795,16 @@ def test_promotion_refuses_a_committed_explorer_with_a_reserved_entry(
     assert not site.exists()
 
 
+@pytest.mark.parametrize("target", ["samples/synthetic/manifest.json", "missing"], ids=["file", "dangling"])
 @pytest.mark.parametrize("name", ["link.txt", "index.html", ".hidden"])
-def test_promotion_refuses_a_committed_explorer_with_a_symlink(tmp_path: Path, name: str) -> None:
+def test_promotion_refuses_a_committed_explorer_with_a_symlink(
+    tmp_path: Path, name: str, target: str
+) -> None:
     repo = tmp_path / "repo"
     manifest, _ = committed_sample(repo)
     link = repo / "explorer" / name
     link.unlink(missing_ok=True)
-    link.symlink_to(manifest)
+    link.symlink_to(repo / target)
     commit_all(repo, "symlink")
     site = tmp_path / "site"
 
