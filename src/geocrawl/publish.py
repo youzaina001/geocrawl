@@ -62,13 +62,32 @@ class _StepError(Exception):
 # Commit stamping (ADR 0017): refuse dirty or unresolvable inputs.
 
 
-def _git(folder: Path, *args: str) -> subprocess.CompletedProcess[str]:
+# With these variables Git would read another repository than the one that holds the folder.
+_GIT_LOCATION_VARIABLES = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+
+
+def _git_bytes(folder: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    env = {name: value for name, value in os.environ.items() if name not in _GIT_LOCATION_VARIABLES}
     try:
-        return subprocess.run(
-            ["git", *args], cwd=folder, check=False, capture_output=True, text=True
-        )
+        return subprocess.run(["git", *args], cwd=folder, env=env, check=False, capture_output=True)
     except OSError as exc:
-        raise ValueError(f"Cannot resolve producing commit: git is not available ({exc})") from exc
+        raise ValueError(f"Cannot run git in {folder}: {exc}") from exc
+
+
+def _git(folder: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    result = _git_bytes(folder, *args)
+    return subprocess.CompletedProcess(
+        result.args, result.returncode, os.fsdecode(result.stdout), os.fsdecode(result.stderr)
+    )
 
 
 def resolve_commit(folder: Path) -> str:
@@ -529,7 +548,7 @@ def _collect_explorer_files(source_dir: Path) -> dict[Path, bytes]:
     if source_dir.is_symlink() or not source_dir.is_dir():
         raise ValueError(
             f"Explorer directory not found: {source_dir}. "
-            "Run geocrawl promote from its repository checkout."
+            "geocrawl promote needs an installation from the repository checkout (make install)."
         )
     index_path = source_dir / "index.html"
     if index_path.is_symlink():
@@ -603,25 +622,27 @@ def _collect_release_bundle_files(release_dir: Path) -> dict[Path, bytes]:
 def _committed_explorer_files(commit: str) -> dict[Path, bytes]:
     """Read explorer/ from Git at a commit in the history of the checkout that runs geocrawl."""
     checkout = DEFAULT_EXPLORER_DIR.parent
-    if _git(checkout, "merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+
+    def read(*args: str, expected: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[bytes]:
+        result = _git_bytes(checkout, *args)
+        if result.returncode not in expected:
+            reason = os.fsdecode(result.stderr).strip()
+            raise ValueError(f"Cannot verify the explorer at commit {commit}: {reason}")
+        return result
+
+    # merge-base answers "no" with exit code 1; every other code is a failure of Git.
+    if read("merge-base", "--is-ancestor", commit, "HEAD", expected=(0, 1)).returncode == 1:
         raise ValueError(
             f"Cannot verify the explorer: commit {commit} is not in the history of {checkout}"
         )
     tree = f"{commit}:./{DEFAULT_EXPLORER_DIR.name}"
-    listing = _git(checkout, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree)
-    if listing.returncode != 0:
-        raise ValueError(f"Cannot verify the explorer: commit {commit} has no explorer/")
-    files: dict[Path, bytes] = {}
-    for name in filter(None, listing.stdout.split("\0")):
-        if any(part.startswith(".") for part in name.split("/")):
-            continue
-        blob = subprocess.run(
-            ["git", "cat-file", "blob", f"{tree}/{name}"], cwd=checkout, check=False, capture_output=True
-        )
-        if blob.returncode != 0:
-            raise ValueError(f"Cannot verify the explorer: cannot read {name} at commit {commit}")
-        files[Path(name)] = blob.stdout
-    return files
+    listing = read("ls-tree", "-r", "-z", "--name-only", "--full-tree", tree).stdout
+    names = [name for name in os.fsdecode(listing).split("\0") if name]
+    return {
+        Path(name): read("cat-file", "blob", f"{tree}/{name}").stdout
+        for name in names
+        if not any(part.startswith(".") for part in name.split("/"))
+    }
 
 
 def _check_explorer_source(source: Path, files: dict[Path, bytes], commit: str) -> None:

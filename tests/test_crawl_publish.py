@@ -31,6 +31,7 @@ from tests.crawl_helpers import (
     write_sample,
 )
 
+CHECKOUT_EXPLORER = publish.DEFAULT_EXPLORER_DIR
 RUN_NAME = re.compile(r"^\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{40}$")
 
 
@@ -729,71 +730,94 @@ def test_promote_cli_has_no_option_for_another_explorer(
     assert "--explorer-dir" in capsys.readouterr().err
 
 
-def test_promote_cli_rejects_a_missing_index_and_ignores_hidden_files(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_the_default_explorer_belongs_to_this_checkout() -> None:
+    assert CHECKOUT_EXPLORER == REPO / "explorer"
+
+
+@pytest.mark.parametrize("options", [[], ["--yes"]], ids=["preview", "confirmed"])
+@pytest.mark.parametrize(
+    ("index", "reason"),
+    [(None, "is missing index.html"), (b" \n", "must contain a non-empty index.html")],
+    ids=["missing", "empty"],
+)
+def test_promote_cli_rejects_a_committed_explorer_without_an_index(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    index: bytes | None,
+    reason: str,
+    options: list[str],
 ) -> None:
-    manifest, head = committed_sample(tmp_path / "repo")
+    files = {"app.js": b"// app\n"} if index is None else {"app.js": b"// app\n", "index.html": index}
+    manifest, _ = committed_sample(tmp_path / "repo", explorer=files)
     run_dir = build_run(manifest, tmp_path / "runs")
     site = tmp_path / "site"
-    index = tmp_path / "repo" / "explorer" / "index.html"
-    content = index.read_bytes()
-    argv = ["promote", str(run_dir), "--publish-dir", str(site), "--yes"]
 
-    index.unlink()
-    assert main(argv) == 1
-    assert "index.html" in capsys.readouterr().err
+    assert main(["promote", str(run_dir), "--publish-dir", str(site), *options]) == 1
+    assert reason in capsys.readouterr().err
     assert not site.exists()
 
-    index.write_bytes(content)
-    (index.parent / ".DS_Store").write_bytes(b"ignored")
-    assert main(argv) == 0
-    assert not (site / ".DS_Store").exists()
-    assert not (site / "releases" / head / ".DS_Store").exists()
+
+def test_promotion_leaves_hidden_explorer_files_out(tmp_path: Path) -> None:
+    files = {"index.html": b"<html></html>\n", ".committed": b"hidden"}
+    manifest, head = committed_sample(tmp_path / "repo", explorer=files)
+    (tmp_path / "repo" / "explorer" / ".DS_Store").write_bytes(b"hidden")
+    site = tmp_path / "site"
+
+    assert promote(build_run(manifest, tmp_path / "runs"), site, confirm=True).published is True
+    for name in (".committed", ".DS_Store"):
+        assert not (site / name).exists()
+        assert not (site / "releases" / head / name).exists()
 
 
 @pytest.mark.parametrize(
     "reserved_name",
     ["comparison.json", "run-summary.json", "releases", ".bundle-manifest.json"],
 )
-def test_explorer_rejects_reserved_root_entries_and_symlinks(
-    tmp_path: Path, reserved_name: str
+@pytest.mark.parametrize("kind", ["entry", "symlink"])
+def test_promotion_refuses_a_committed_explorer_with_a_reserved_entry(
+    tmp_path: Path, reserved_name: str, kind: str
 ) -> None:
-    manifest, _ = committed_sample(tmp_path / "repo")
-    run_dir = build_run(manifest, tmp_path / "runs")
+    repo = tmp_path / "repo"
+    manifest, _ = committed_sample(repo)
+    reserved = repo / "explorer" / reserved_name
+    if kind == "symlink":
+        reserved.symlink_to(manifest)
+    elif reserved_name == "releases":
+        reserved.mkdir()
+        (reserved / "file.txt").write_text("x", encoding="utf-8")
+    else:
+        reserved.write_text("{}\n", encoding="utf-8")
+    commit_all(repo, "reserved entry")
     site = tmp_path / "site"
-    explorer = tmp_path / "repo" / "explorer"
 
-    reserved_target = explorer / reserved_name
-    if reserved_name == "releases":
-        reserved_target.mkdir()
-    else:
-        reserved_target.write_text("{}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="reserved"):
-        promote(run_dir, site, confirm=True)
-    if reserved_name == "releases":
-        reserved_target.rmdir()
-    else:
-        reserved_target.unlink()
-
-    reserved_target.symlink_to(tmp_path / "missing-target")
-    with pytest.raises(ValueError, match="reserved|symlink"):
-        promote(run_dir, site, confirm=True)
-    reserved_target.unlink()
-
-    (explorer / "link.txt").symlink_to(manifest)
-    with pytest.raises(ValueError, match="symlink"):
-        promote(run_dir, site, confirm=True)
+    with pytest.raises(ValueError, match="cannot contain reserved entry"):
+        promote(build_run(manifest, tmp_path / "runs"), site, confirm=True)
     assert not site.exists()
 
 
-def test_missing_explorer_asks_for_the_repository_checkout(
+@pytest.mark.parametrize("name", ["link.txt", "index.html", ".hidden"])
+def test_promotion_refuses_a_committed_explorer_with_a_symlink(tmp_path: Path, name: str) -> None:
+    repo = tmp_path / "repo"
+    manifest, _ = committed_sample(repo)
+    link = repo / "explorer" / name
+    link.unlink(missing_ok=True)
+    link.symlink_to(manifest)
+    commit_all(repo, "symlink")
+    site = tmp_path / "site"
+
+    with pytest.raises(ValueError, match="cannot contain symlinks"):
+        promote(build_run(manifest, tmp_path / "runs"), site, confirm=True)
+    assert not site.exists()
+
+
+def test_missing_explorer_asks_for_an_installation_from_the_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest, _ = committed_sample(tmp_path / "repo")
     run_dir = build_run(manifest, tmp_path / "runs")
     monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", tmp_path / "missing-explorer")
 
-    with pytest.raises(ValueError, match="repository checkout"):
+    with pytest.raises(ValueError, match="make install"):
         promote(run_dir, tmp_path / "site", confirm=False)
 
 
@@ -821,9 +845,10 @@ def test_promotion_refuses_an_explorer_that_differs_from_the_commit(
     assert not site.exists()
 
 
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirmed"])
 @pytest.mark.parametrize(("change", "name"), list(_EXPLORER_CHANGES.values()), ids=list(_EXPLORER_CHANGES))
 def test_rollback_refuses_a_release_that_differs_from_the_commit(
-    tmp_path: Path, change: Callable[[Path], object], name: str
+    tmp_path: Path, change: Callable[[Path], object], name: str, confirm: bool
 ) -> None:
     first, second, first_commit, _ = _two_releases(tmp_path)
     site = tmp_path / "site"
@@ -838,11 +863,12 @@ def test_rollback_refuses_a_release_that_differs_from_the_commit(
     (release / ".bundle-manifest.json").write_text(json.dumps({"files": names}, indent=2) + "\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match=f"does not match explorer/ at commit {first_commit}: {name}"):
-        promote(release, site, confirm=True)
+        promote(release, site, confirm=confirm)
     assert {path: path.read_bytes() for path in site.iterdir() if path.is_file()} == before
 
 
-def test_promotion_refuses_a_commit_outside_the_history_of_the_checkout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirmed"])
+def test_a_commit_outside_the_history_of_the_checkout_is_refused(tmp_path: Path, confirm: bool) -> None:
     repo = tmp_path / "repo"
     manifest, _ = committed_sample(repo)
     git(repo, "checkout", "-q", "-b", "other")
@@ -852,11 +878,52 @@ def test_promotion_refuses_a_commit_outside_the_history_of_the_checkout(tmp_path
 
     git(repo, "checkout", "-q", "main")
     with pytest.raises(ValueError, match="not in the history"):
-        promote(run_dir, site, confirm=True)
+        promote(run_dir, site, confirm=confirm)
     assert not site.exists()
 
     git(repo, "checkout", "-q", "other")
     assert promote(run_dir, site, confirm=True).published is True
+
+    git(repo, "checkout", "-q", "main")
+    release = next((site / "releases").iterdir())
+    with pytest.raises(ValueError, match="not in the history"):
+        promote(release, tmp_path / "restored", confirm=confirm)
+    assert not (tmp_path / "restored").exists()
+
+
+def test_a_failure_of_git_is_reported_with_its_own_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, _, first_commit, _ = _two_releases(tmp_path)
+    shallow = tmp_path / "shallow"
+    git(tmp_path, "clone", "-q", "--depth", "1", (tmp_path / "repo").as_uri(), str(shallow))
+    monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", shallow / "explorer")
+
+    with pytest.raises(ValueError, match=rf"commit {first_commit}: \S") as failure:
+        promote(first, tmp_path / "site", confirm=False)
+    assert "not in the history" not in str(failure.value)
+
+
+def test_a_missing_checkout_is_reported_as_such(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest, head = committed_sample(tmp_path / "repo")
+    site = tmp_path / "site"
+    promote(build_run(manifest, tmp_path / "runs"), site, confirm=True)
+    missing = tmp_path / "missing-checkout"
+    monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", missing / "explorer")
+
+    with pytest.raises(ValueError, match=f"Cannot run git in {re.escape(str(missing))}"):
+        promote(site / "releases" / head, site, confirm=False)
+
+
+def test_promotion_reads_the_repository_of_its_own_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, _ = committed_sample(tmp_path / "repo")
+    run_dir = build_run(manifest, tmp_path / "runs")
+    other = init_repo(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+
+    assert promote(run_dir, tmp_path / "site", confirm=True).published is True
 
 
 def test_rollback_bundle_validation_rejects_broken_symlinks_missing_markers_and_conflicts(

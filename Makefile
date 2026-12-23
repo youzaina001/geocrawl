@@ -12,13 +12,13 @@ help:
 	@echo "  make install       Install the package and development tools"
 	@echo "  make test          Run the Python test suite"
 	@echo "  make test-explorer Run explorer JS unit tests (requires node)"
-	@echo "  make test-browser  Run headless Chrome explorer verification"
+	@echo "  make test-browser  Run headless Chrome explorer verification (commit explorer/ first)"
 	@echo "  make lint          Ruff check"
 	@echo "  make typecheck     Mypy typecheck"
 	@echo "  make check         Run test, lint, typecheck, and explorer unit tests"
 	@echo "  make format        Ruff format"
 	@echo "  make demo          Offline crawl freshness demo (handwritten + Cloudflare)"
-	@echo "  make preview       Promote latest Cloudflare demo to $(SITE_DIR) and serve locally"
+	@echo "  make preview       Promote latest Cloudflare demo to $(SITE_DIR) and serve locally (commit explorer/ first)"
 	@echo "  make clean         Remove caches and local data/"
 
 install:
