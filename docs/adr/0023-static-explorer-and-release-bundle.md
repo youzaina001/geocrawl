@@ -13,11 +13,12 @@ At runtime, `app.js` fetches `./comparison.json` with `cache: "no-store"`, valid
 
 ## Unified release bundle and rollback
 
-`geocrawl promote <run> --publish-dir <site> [--explorer-dir <dir>] [--yes]` writes the explorer bundle and `comparison.json` into `<site>/releases/<commit>/` first. It replaces each active file atomically, finishing with `comparison.json`. A reader during promotion can see files from different releases. A single atomic switch for the whole directory would require a separate deployment mechanism.
+`geocrawl promote <run> --publish-dir <site> [--yes]` writes the explorer bundle and `comparison.json` into `<site>/releases/<commit>/` first. It replaces each active file atomically, finishing with `comparison.json`. A reader during promotion can see files from different releases. A single atomic switch for the whole directory would require a separate deployment mechanism.
 
 1. Each release directory records managed relative explorer file paths inside a hidden `.bundle-manifest.json`, keeping `<site>/` root free of bundle metadata. Symlinks, special files, missing or empty `index.html`, and reserved root names (`comparison.json`, `run-summary.json`, `releases`) are rejected before any published file is touched.
 2. Re-promoting the same commit verifies byte-for-byte equality across `comparison.json` and every file in the release bundle, aborting on any mismatch.
-3. Rolling back by promoting `<site>/releases/<old-commit>` defaults `--explorer-dir` to that release directory, restoring the matching interface and `comparison.json` together. If an active file write fails, promotion attempts to restore the files already replaced and reports any restoration failure. It removes obsolete managed files only after replacing `comparison.json`, leaving unmanaged files such as `robots.txt` untouched.
+3. Rolling back by promoting `<site>/releases/<old-commit>` takes the explorer from that release directory, restoring the matching interface and `comparison.json` together. If an active file write fails, promotion attempts to restore the files already replaced and reports any restoration failure. It removes obsolete managed files only after replacing `comparison.json`, leaving unmanaged files such as `robots.txt` untouched.
+4. Promotion and rollback publish only committed explorer files. Every file must be identical to `explorer/` at the comparison's `producing_commit`, read from Git, and that commit must be in the history of the checkout that runs `geocrawl`. A difference stops the command before the preview. No option publishes another folder: commit explorer changes first, then build again. A release from a commit that never reached the current branch can be restored only from a checkout of that commit.
 
 ## Verification split
 
@@ -27,6 +28,6 @@ End-to-end browser behavior is verified in headless Google Chrome over WebSocket
 
 ## Local preview and deployment boundary
 
-`make preview` builds the offline demo (`make demo`), promotes the latest Cloudflare candidate into `data/site/`, and serves it locally on `127.0.0.1` via `python -m http.server` for maintainer inspection.
+`make preview` builds the offline demo (`make demo`), promotes the latest Cloudflare candidate into `data/site/` (so it needs committed explorer files), and serves it locally on `127.0.0.1` via `python -m http.server` for maintainer inspection.
 
 For public hosting (such as manual upload to Cloudflare Pages with `wrangler pages deploy`), copy only the active files from `<site>/` excluding `<site>/releases/` into a staging directory so release history remains in the maintainer workspace rather than on the public edge. Provisioning a live Cloudflare Pages project and automated cloud deployment remain out of scope.

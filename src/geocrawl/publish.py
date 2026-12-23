@@ -503,15 +503,6 @@ def _has_release_marker(run_dir: Path) -> bool:
     )
 
 
-def _resolve_explorer_source(run_dir: Path, explorer_dir: Path | None) -> Path:
-    """Choose the explorer asset directory for promotion or rollback."""
-    if explorer_dir is not None:
-        return explorer_dir
-    if _has_release_marker(run_dir):
-        return run_dir
-    return DEFAULT_EXPLORER_DIR
-
-
 def _walk_explorer_dir(
     current_dir: Path, rel_dir: Path, files: dict[Path, bytes]
 ) -> None:
@@ -533,15 +524,13 @@ def _walk_explorer_dir(
             raise ValueError(f"Unsupported file type in explorer bundle: {entry}")
 
 
-def _collect_explorer_files(source_dir: Path, *, is_default: bool = False) -> dict[Path, bytes]:
-    """Read standalone explorer assets, refusing symlinks, reserved names, and missing index.html."""
+def _collect_explorer_files(source_dir: Path) -> dict[Path, bytes]:
+    """Read the explorer assets, refusing symlinks, reserved names, and missing index.html."""
     if source_dir.is_symlink() or not source_dir.is_dir():
-        if is_default or source_dir == DEFAULT_EXPLORER_DIR:
-            raise ValueError(
-                f"Default explorer directory not found: {source_dir}. "
-                "Pass --explorer-dir if running outside the repository checkout."
-            )
-        raise ValueError(f"Explorer directory not found: {source_dir}")
+        raise ValueError(
+            f"Explorer directory not found: {source_dir}. "
+            "Run geocrawl promote from its repository checkout."
+        )
     index_path = source_dir / "index.html"
     if index_path.is_symlink():
         raise ValueError(f"Explorer bundle cannot contain symlinks: {index_path}")
@@ -609,6 +598,43 @@ def _collect_release_bundle_files(release_dir: Path) -> dict[Path, bytes]:
             f"Release bundle at {release_dir} does not match {BUNDLE_MANIFEST_FILE}"
         )
     return {rel: files[rel] for rel in sorted(files, key=lambda p: p.as_posix())}
+
+
+def _committed_explorer_files(commit: str) -> dict[Path, bytes]:
+    """Read explorer/ from Git at a commit in the history of the checkout that runs geocrawl."""
+    checkout = DEFAULT_EXPLORER_DIR.parent
+    if _git(checkout, "merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+        raise ValueError(
+            f"Cannot verify the explorer: commit {commit} is not in the history of {checkout}"
+        )
+    tree = f"{commit}:./{DEFAULT_EXPLORER_DIR.name}"
+    listing = _git(checkout, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree)
+    if listing.returncode != 0:
+        raise ValueError(f"Cannot verify the explorer: commit {commit} has no explorer/")
+    files: dict[Path, bytes] = {}
+    for name in filter(None, listing.stdout.split("\0")):
+        if any(part.startswith(".") for part in name.split("/")):
+            continue
+        blob = subprocess.run(
+            ["git", "cat-file", "blob", f"{tree}/{name}"], cwd=checkout, check=False, capture_output=True
+        )
+        if blob.returncode != 0:
+            raise ValueError(f"Cannot verify the explorer: cannot read {name} at commit {commit}")
+        files[Path(name)] = blob.stdout
+    return files
+
+
+def _check_explorer_source(source: Path, files: dict[Path, bytes], commit: str) -> None:
+    """Refuse explorer files that differ from the ones committed with the comparison."""
+    committed = _committed_explorer_files(commit)
+    changed = [
+        rel.as_posix() for rel in sorted({*files, *committed}) if files.get(rel) != committed.get(rel)
+    ]
+    if changed:
+        raise ValueError(
+            f"{source} does not match explorer/ at commit {commit}: {', '.join(changed)}. "
+            "Only committed explorer files can be published."
+        )
 
 
 def _render_bundle_manifest(explorer_files: dict[Path, bytes]) -> bytes:
@@ -886,10 +912,10 @@ def promote(
     publish_dir: Path,
     *,
     confirm: bool,
-    explorer_dir: Path | None = None,
 ) -> Promotion:
     """Compare the candidate to the active release and publish only on confirmation.
 
+    The explorer files must be the ones committed at the comparison's producing commit.
     Keep the bundle in publish_dir/releases/<commit>/ for rollback. Replace active files
     individually, ending with comparison.json. On a write error, attempt to restore the
     files already replaced. Readers can see a mix of releases during promotion.
@@ -911,20 +937,13 @@ def promote(
             raise ValueError(f"Run {run_dir} did not succeed (status {status!r})")
     candidate_bytes, candidate = _read_comparison(source)
 
-    explorer_source = _resolve_explorer_source(run_dir, explorer_dir)
-    if explorer_dir is None and explorer_source == run_dir:
+    if _has_release_marker(run_dir):
+        explorer_source = run_dir
         explorer_files = _collect_release_bundle_files(run_dir)
     else:
-        explorer_files = _collect_explorer_files(
-            explorer_source, is_default=(explorer_dir is None)
-        )
-        if _has_release_marker(run_dir):
-            release_files = _collect_release_bundle_files(run_dir)
-            if release_files != explorer_files:
-                raise ValueError(
-                    f"{run_dir} already holds a different release bundle for commit "
-                    f"{candidate['producing_commit']}"
-                )
+        explorer_source = DEFAULT_EXPLORER_DIR
+        explorer_files = _collect_explorer_files(explorer_source)
+    _check_explorer_source(explorer_source, explorer_files, candidate["producing_commit"])
 
     if publish_dir.is_symlink() or (publish_dir.exists() and not publish_dir.is_dir()):
         raise ValueError(f"Publish path is not a directory: {publish_dir}")
