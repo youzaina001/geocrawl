@@ -122,11 +122,28 @@ def write_sample(
     return path
 
 
+def write_explorer(repo: Path, files: dict[str, bytes]) -> None:
+    """Replace the explorer folder of a repo."""
+    shutil.rmtree(repo / "explorer", ignore_errors=True)
+    for rel, content in files.items():
+        path = repo / "explorer" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
 def committed_sample(
-    repo: Path, *, tamper: bool = False, include_failed: bool = False
+    repo: Path,
+    *,
+    tamper: bool = False,
+    include_failed: bool = False,
+    explorer: dict[str, bytes] | None = None,
 ) -> tuple[Path, str]:
-    """Create a repo with one sample under samples/synthetic and commit it."""
+    """Commit one sample under samples/synthetic and an explorer, by default a copy of the bundled one."""
     init_repo(repo)
+    if explorer is None:
+        shutil.copytree(REPO / "explorer", repo / "explorer")
+    else:
+        write_explorer(repo, explorer)
     manifest = write_sample(
         repo / "samples" / "synthetic", tamper=tamper, include_failed=include_failed
     )

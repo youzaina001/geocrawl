@@ -46,9 +46,9 @@ this page and the comparison data at `/projects/geocrawl/comparison.json`.
    counted twice, then **aggregate and check** the figures in DuckDB
    ([ADR 0018](docs/adr/0018-python-and-duckdb.md)).
 4. **Build, promote and publish.** `geocrawl build` writes a candidate and never
-   publishes. `geocrawl promote <run> --publish-dir <site> --yes` bundles
-   `explorer/` with `comparison.json` under `<site>/releases/<commit>/` and
-   replaces each active file in turn, ending with `comparison.json`
+   publishes. `geocrawl promote <run> --publish-dir <site> --yes` bundles the
+   committed `explorer/` with `comparison.json` in `<site>/releases/<commit>/`,
+   then replaces each active file in turn, ending with `comparison.json`
    ([ADR 0017](docs/adr/0017-serve-precomputed-comparisons.md),
    [ADR 0023](docs/adr/0023-static-explorer-and-release-bundle.md)). For
    Cloudflare Pages, copy the active files in `<site>/` excluding `releases/`

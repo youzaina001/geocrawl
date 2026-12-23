@@ -27,10 +27,18 @@ from tests.crawl_helpers import (
     git,
     init_repo,
     sha256_of,
+    write_explorer,
     write_sample,
 )
 
+CHECKOUT_EXPLORER = publish.DEFAULT_EXPLORER_DIR
 RUN_NAME = re.compile(r"^\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{40}$")
+
+
+@pytest.fixture(autouse=True)
+def sample_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Treat the sample repository as the checkout that runs geocrawl."""
+    monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", tmp_path / "repo" / "explorer")
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -248,14 +256,25 @@ def test_failed_build_records_the_failed_step_and_writes_no_comparison(tmp_path:
 # Decision 4: promote previews side by side and publishes only with confirmation.
 
 
-def _two_releases(tmp_path: Path) -> tuple[Path, Path, str, str]:
+def _two_releases(
+    tmp_path: Path, explorers: tuple[dict[str, bytes], dict[str, bytes]] | None = None
+) -> tuple[Path, Path, str, str]:
     repo = tmp_path / "repo"
-    manifest, first_commit = committed_sample(repo)
+    manifest, first_commit = committed_sample(repo, explorer=explorers[0] if explorers else None)
     first = build_run(manifest, tmp_path / "runs")
+    if explorers:
+        write_explorer(repo, explorers[1])
     write_sample(manifest.parent, later_text="The default timeout is thirty long seconds.", later_window="2026-05")
     second_commit = commit_all(repo, "refresh")
     second = build_run(manifest, tmp_path / "runs")
     return first, second, first_commit, second_commit
+
+
+def _promote_first(tmp_path: Path, first: Path, first_commit: str, site: Path) -> None:
+    """Publish the first release from a checkout of its commit, then return to the newest one."""
+    git(tmp_path / "repo", "checkout", "-q", first_commit)
+    promote(first, site, confirm=True)
+    git(tmp_path / "repo", "checkout", "-q", "main")
 
 
 def test_first_promotion_preview_says_first_release_and_publishes_nothing(tmp_path: Path) -> None:
@@ -583,15 +602,6 @@ def test_promotion_refuses_duplicate_json_members(tmp_path: Path) -> None:
     assert not (tmp_path / "site").exists()
 
 
-def _write_explorer_dir(root: Path, files: dict[str, bytes]) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    for rel, content in files.items():
-        path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    return root
-
-
 def test_confirmed_promotion_bundles_explorer_assets_and_release_manifest(tmp_path: Path) -> None:
     manifest, head = committed_sample(tmp_path / "repo")
     run_dir = build_run(manifest, tmp_path / "runs")
@@ -600,13 +610,13 @@ def test_confirmed_promotion_bundles_explorer_assets_and_release_manifest(tmp_pa
     preview_result = promote(run_dir, site, confirm=False)
     assert preview_result.published is False
     assert "explorer bundle" in preview_result.preview.lower()
-    assert str(REPO / "explorer") in preview_result.preview
+    assert str(tmp_path / "repo" / "explorer") in preview_result.preview
     assert not site.exists()
 
     result = promote(run_dir, site, confirm=True)
     assert result.published is True
     assert "explorer bundle" in result.preview.lower()
-    assert str(REPO / "explorer") in result.preview
+    assert str(tmp_path / "repo" / "explorer") in result.preview
 
     for asset in ("index.html", "styles.css", "theme.css", "app.js", "lib.js"):
         expected = (REPO / "explorer" / asset).read_bytes()
@@ -626,25 +636,19 @@ def test_confirmed_promotion_bundles_explorer_assets_and_release_manifest(tmp_pa
 def test_rollback_restores_release_explorer_assets_and_removes_newer_stale_files(
     tmp_path: Path,
 ) -> None:
-    first, second, first_commit, second_commit = _two_releases(tmp_path)
-    v1_explorer = _write_explorer_dir(
-        tmp_path / "v1_explorer",
-        {"index.html": b"<html>v1</html>\n", "app.js": b"// v1\n"},
-    )
-    v2_explorer = _write_explorer_dir(
-        tmp_path / "v2_explorer",
-        {
-            "index.html": b"<html>v2</html>\n",
-            "app.js": b"// v2\n",
-            "extra.js": b"// extra\n",
-            "assets/v2.css": b"body{}\n",
-        },
-    )
+    v1 = {"index.html": b"<html>v1</html>\n", "app.js": b"// v1\n"}
+    v2 = {
+        "index.html": b"<html>v2</html>\n",
+        "app.js": b"// v2\n",
+        "extra.js": b"// extra\n",
+        "assets/v2.css": b"body{}\n",
+    }
+    first, second, first_commit, second_commit = _two_releases(tmp_path, (v1, v2))
     site = tmp_path / "site"
 
-    promote(first, site, confirm=True, explorer_dir=v1_explorer)
+    _promote_first(tmp_path, first, first_commit, site)
     (site / "robots.txt").write_text("User-agent: *\n", encoding="utf-8")
-    promote(second, site, confirm=True, explorer_dir=v2_explorer)
+    promote(second, site, confirm=True)
     assert (site / "index.html").read_bytes() == b"<html>v2</html>\n"
     assert (site / "extra.js").is_file()
     assert (site / "assets" / "v2.css").is_file()
@@ -661,45 +665,39 @@ def test_rollback_restores_release_explorer_assets_and_removes_newer_stale_files
     assert (site / "releases" / second_commit / "comparison.json").is_file()
 
 
-def test_re_promoting_same_commit_with_modified_explorer_aborts(tmp_path: Path) -> None:
+def test_re_promoting_same_commit_aborts_when_the_stored_release_changed(tmp_path: Path) -> None:
     manifest, head = committed_sample(tmp_path / "repo")
     first_run = build_run(manifest, tmp_path / "runs")
     second_run = build_run(manifest, tmp_path / "runs")
-    v1_explorer = _write_explorer_dir(tmp_path / "v1_explorer", {"index.html": b"<html>v1</html>\n"})
-    v2_explorer = _write_explorer_dir(tmp_path / "v2_explorer", {"index.html": b"<html>v2</html>\n"})
     site = tmp_path / "site"
 
-    promote(first_run, site, confirm=True, explorer_dir=v1_explorer)
+    promote(first_run, site, confirm=True)
     before_index = (site / "index.html").read_bytes()
     before_comparison = (site / "comparison.json").read_bytes()
+    stored_index = site / "releases" / head / "index.html"
+    stored_index.write_bytes(b"<html>changed</html>\n")
 
     with pytest.raises(ValueError, match="different release bundle"):
-        promote(second_run, site, confirm=True, explorer_dir=v2_explorer)
+        promote(second_run, site, confirm=True)
 
     assert (site / "index.html").read_bytes() == before_index
     assert (site / "comparison.json").read_bytes() == before_comparison
-    assert (site / "releases" / head / "index.html").read_bytes() == before_index
+    assert stored_index.read_bytes() == b"<html>changed</html>\n"
 
 
 def test_failed_rename_leaves_explorer_and_comparison_intact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first, second, _, _ = _two_releases(tmp_path)
-    v1_explorer = _write_explorer_dir(
-        tmp_path / "v1_explorer",
-        {"index.html": b"<html>v1</html>\n", "app.js": b"// v1\n"},
-    )
-    v2_explorer = _write_explorer_dir(
-        tmp_path / "v2_explorer",
-        {
-            "index.html": b"<html>v2</html>\n",
-            "app.js": b"// v2\n",
-            "extra.js": b"// extra\n",
-            "assets/v2.css": b"body{}\n",
-        },
-    )
+    v1 = {"index.html": b"<html>v1</html>\n", "app.js": b"// v1\n"}
+    v2 = {
+        "index.html": b"<html>v2</html>\n",
+        "app.js": b"// v2\n",
+        "extra.js": b"// extra\n",
+        "assets/v2.css": b"body{}\n",
+    }
+    first, second, first_commit, _ = _two_releases(tmp_path, (v1, v2))
     site = tmp_path / "site"
-    promote(first, site, confirm=True, explorer_dir=v1_explorer)
+    _promote_first(tmp_path, first, first_commit, site)
     before_comparison = (site / "comparison.json").read_bytes()
     before_index = (site / "index.html").read_bytes()
     before_app = (site / "app.js").read_bytes()
@@ -713,7 +711,7 @@ def test_failed_rename_leaves_explorer_and_comparison_intact(
 
     monkeypatch.setattr(publish.os, "replace", failing_replace)
     with pytest.raises(OSError, match="disk full"):
-        promote(second, site, confirm=True, explorer_dir=v2_explorer)
+        promote(second, site, confirm=True)
 
     assert (site / "comparison.json").read_bytes() == before_comparison
     assert (site / "index.html").read_bytes() == before_index
@@ -723,138 +721,218 @@ def test_failed_rename_leaves_explorer_and_comparison_intact(
     assert [p for p in site.rglob("*") if p.name.endswith(".tmp")] == []
 
 
-def test_promote_cli_accepts_explorer_dir_and_rejects_missing_index(
+def test_promote_cli_has_no_option_for_another_explorer(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    manifest, head = committed_sample(tmp_path / "repo")
+    with pytest.raises(SystemExit) as excinfo:
+        main(["promote", "run", "--publish-dir", str(tmp_path / "site"), "--explorer-dir", "other"])
+    assert excinfo.value.code == 2
+    assert "--explorer-dir" in capsys.readouterr().err
+
+
+def test_the_default_explorer_belongs_to_this_checkout() -> None:
+    assert CHECKOUT_EXPLORER == REPO / "explorer"
+
+
+@pytest.mark.parametrize("options", [[], ["--yes"]], ids=["preview", "confirmed"])
+@pytest.mark.parametrize(
+    ("index", "reason"),
+    [(None, "is missing index.html"), (b" \n", "must contain a non-empty index.html")],
+    ids=["missing", "empty"],
+)
+def test_promote_cli_rejects_a_committed_explorer_without_an_index(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    index: bytes | None,
+    reason: str,
+    options: list[str],
+) -> None:
+    files = {"app.js": b"// app\n"} if index is None else {"app.js": b"// app\n", "index.html": index}
+    manifest, _ = committed_sample(tmp_path / "repo", explorer=files)
     run_dir = build_run(manifest, tmp_path / "runs")
     site = tmp_path / "site"
 
-    missing_index = _write_explorer_dir(tmp_path / "missing_index", {"app.js": b"// no html\n"})
-    assert (
-        main(["promote", str(run_dir), "--publish-dir", str(site), "--explorer-dir", str(missing_index)])
-        == 1
-    )
-    assert "index.html" in capsys.readouterr().err
+    assert main(["promote", str(run_dir), "--publish-dir", str(site), *options]) == 1
+    assert reason in capsys.readouterr().err
     assert not site.exists()
 
-    assert (
-        main(
-            [
-                "promote",
-                str(run_dir),
-                "--publish-dir",
-                str(site),
-                "--explorer-dir",
-                str(missing_index),
-                "--yes",
-            ]
-        )
-        == 1
-    )
-    assert "index.html" in capsys.readouterr().err
-    assert not site.exists()
 
-    symlink_explorer = _write_explorer_dir(tmp_path / "symlink_explorer", {"index.html": b"<html>ok</html>\n"})
-    secret = tmp_path / "secret.txt"
-    secret.write_text("secret", encoding="utf-8")
-    (symlink_explorer / "leak.txt").symlink_to(secret)
-    assert (
-        main(
-            [
-                "promote",
-                str(run_dir),
-                "--publish-dir",
-                str(site),
-                "--explorer-dir",
-                str(symlink_explorer),
-                "--yes",
-            ]
-        )
-        == 1
-    )
-    assert "symlink" in capsys.readouterr().err.lower()
-    assert not site.exists()
+def test_promotion_leaves_hidden_explorer_files_out(tmp_path: Path) -> None:
+    files = {"index.html": b"<html></html>\n", ".committed": b"hidden"}
+    manifest, head = committed_sample(tmp_path / "repo", explorer=files)
+    (tmp_path / "repo" / "explorer" / ".DS_Store").write_bytes(b"hidden")
+    site = tmp_path / "site"
 
-    good_explorer = _write_explorer_dir(
-        tmp_path / "good_explorer",
-        {
-            "index.html": b"<html>custom</html>\n",
-            "styles.css": b"body { color: #111; }\n",
-            ".DS_Store": b"ignored",
-        },
-    )
-    assert (
-        main(
-            [
-                "promote",
-                str(run_dir),
-                "--publish-dir",
-                str(site),
-                "--explorer-dir",
-                str(good_explorer),
-                "--yes",
-            ]
-        )
-        == 0
-    )
-    capsys.readouterr()
-    assert (site / "index.html").read_bytes() == b"<html>custom</html>\n"
-    assert (site / "releases" / head / "styles.css").read_bytes() == b"body { color: #111; }\n"
-    assert not (site / ".DS_Store").exists()
-    assert not (site / "releases" / head / ".DS_Store").exists()
+    assert promote(build_run(manifest, tmp_path / "runs"), site, confirm=True).published is True
+    for name in (".committed", ".DS_Store"):
+        assert not (site / name).exists()
+        assert not (site / "releases" / head / name).exists()
 
 
 @pytest.mark.parametrize(
     "reserved_name",
     ["comparison.json", "run-summary.json", "releases", ".bundle-manifest.json"],
 )
-def test_standalone_explorer_rejects_reserved_root_entries_and_symlinks(
-    tmp_path: Path, reserved_name: str
+@pytest.mark.parametrize("kind", ["entry", "symlink"])
+def test_promotion_refuses_a_committed_explorer_with_a_reserved_entry(
+    tmp_path: Path, reserved_name: str, kind: str
 ) -> None:
-    manifest, _ = committed_sample(tmp_path / "repo")
-    run_dir = build_run(manifest, tmp_path / "runs")
+    repo = tmp_path / "repo"
+    manifest, _ = committed_sample(repo)
+    reserved = repo / "explorer" / reserved_name
+    if kind == "symlink":
+        reserved.symlink_to(manifest)
+    elif reserved_name == "releases":
+        reserved.mkdir()
+        (reserved / "file.txt").write_text("x", encoding="utf-8")
+    else:
+        reserved.write_text("{}\n", encoding="utf-8")
+    commit_all(repo, "reserved entry")
     site = tmp_path / "site"
 
-    file_explorer = _write_explorer_dir(
-        tmp_path / f"explorer-file-{reserved_name}",
-        {"index.html": b"<html>ok</html>\n"},
-    )
-    reserved_target = file_explorer / reserved_name
-    if reserved_name == "releases":
-        reserved_target.mkdir()
-    else:
-        reserved_target.write_text("{}\n", encoding="utf-8")
-
-    with pytest.raises(ValueError, match="reserved"):
-        promote(run_dir, site, confirm=True, explorer_dir=file_explorer)
-    assert not site.exists()
-
-    symlink_explorer = _write_explorer_dir(
-        tmp_path / f"explorer-link-{reserved_name}",
-        {"index.html": b"<html>ok</html>\n"},
-    )
-    (symlink_explorer / reserved_name).symlink_to(tmp_path / "missing-target")
-    with pytest.raises(ValueError, match="reserved|symlink"):
-        promote(run_dir, site, confirm=True, explorer_dir=symlink_explorer)
+    with pytest.raises(ValueError, match="cannot contain reserved entry"):
+        promote(build_run(manifest, tmp_path / "runs"), site, confirm=True)
     assert not site.exists()
 
 
-def test_missing_default_explorer_suggests_explorer_dir_flag(
+@pytest.mark.parametrize("target", ["samples/synthetic/manifest.json", "missing"], ids=["file", "dangling"])
+@pytest.mark.parametrize("name", ["link.txt", "index.html", ".hidden"])
+def test_promotion_refuses_a_committed_explorer_with_a_symlink(
+    tmp_path: Path, name: str, target: str
+) -> None:
+    repo = tmp_path / "repo"
+    manifest, _ = committed_sample(repo)
+    link = repo / "explorer" / name
+    link.unlink(missing_ok=True)
+    link.symlink_to(repo / target)
+    commit_all(repo, "symlink")
+    site = tmp_path / "site"
+
+    with pytest.raises(ValueError, match="cannot contain symlinks"):
+        promote(build_run(manifest, tmp_path / "runs"), site, confirm=True)
+    assert not site.exists()
+
+
+def test_missing_explorer_asks_for_an_installation_from_the_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest, _ = committed_sample(tmp_path / "repo")
     run_dir = build_run(manifest, tmp_path / "runs")
     monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", tmp_path / "missing-explorer")
 
-    with pytest.raises(ValueError, match="--explorer-dir"):
+    with pytest.raises(ValueError, match="make install"):
         promote(run_dir, tmp_path / "site", confirm=False)
+
+
+# Published explorer files are the committed ones, for a new release and for a rollback.
+
+_EXPLORER_CHANGES: dict[str, tuple[Callable[[Path], object], str]] = {
+    "changed": (lambda folder: (folder / "app.js").write_bytes(b"// changed\n"), "app.js"),
+    "added": (lambda folder: (folder / "extra.js").write_bytes(b"// added\n"), "extra.js"),
+    "missing": (lambda folder: (folder / "theme.css").unlink(), "theme.css"),
+}
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirmed"])
+@pytest.mark.parametrize(("change", "name"), list(_EXPLORER_CHANGES.values()), ids=list(_EXPLORER_CHANGES))
+def test_promotion_refuses_an_explorer_that_differs_from_the_commit(
+    tmp_path: Path, change: Callable[[Path], object], name: str, confirm: bool
+) -> None:
+    manifest, head = committed_sample(tmp_path / "repo")
+    run_dir = build_run(manifest, tmp_path / "runs")
+    site = tmp_path / "site"
+    change(tmp_path / "repo" / "explorer")
+
+    with pytest.raises(ValueError, match=f"does not match explorer/ at commit {head}: {name}"):
+        promote(run_dir, site, confirm=confirm)
+    assert not site.exists()
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirmed"])
+@pytest.mark.parametrize(("change", "name"), list(_EXPLORER_CHANGES.values()), ids=list(_EXPLORER_CHANGES))
+def test_rollback_refuses_a_release_that_differs_from_the_commit(
+    tmp_path: Path, change: Callable[[Path], object], name: str, confirm: bool
+) -> None:
+    first, second, first_commit, _ = _two_releases(tmp_path)
+    site = tmp_path / "site"
+    promote(first, site, confirm=True)
+    promote(second, site, confirm=True)
+    before = {path: path.read_bytes() for path in site.iterdir() if path.is_file()}
+
+    release = site / "releases" / first_commit
+    change(release)
+    # Record the change in the release manifest too, exactly as geocrawl writes it.
+    names = sorted(p.name for p in release.iterdir() if p.name not in ("comparison.json", ".bundle-manifest.json"))
+    (release / ".bundle-manifest.json").write_text(json.dumps({"files": names}, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=f"does not match explorer/ at commit {first_commit}: {name}"):
+        promote(release, site, confirm=confirm)
+    assert {path: path.read_bytes() for path in site.iterdir() if path.is_file()} == before
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirmed"])
+def test_a_commit_outside_the_history_of_the_checkout_is_refused(tmp_path: Path, confirm: bool) -> None:
+    repo = tmp_path / "repo"
+    manifest, _ = committed_sample(repo)
+    git(repo, "checkout", "-q", "-b", "other")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "other")
+    run_dir = build_run(manifest, tmp_path / "runs")
+    site = tmp_path / "site"
+
+    git(repo, "checkout", "-q", "main")
+    with pytest.raises(ValueError, match="not in the history"):
+        promote(run_dir, site, confirm=confirm)
+    assert not site.exists()
+
+    git(repo, "checkout", "-q", "other")
+    assert promote(run_dir, site, confirm=True).published is True
+
+    git(repo, "checkout", "-q", "main")
+    release = next((site / "releases").iterdir())
+    with pytest.raises(ValueError, match="not in the history"):
+        promote(release, tmp_path / "restored", confirm=confirm)
+    assert not (tmp_path / "restored").exists()
+
+
+def test_a_failure_of_git_is_reported_with_its_own_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, _, first_commit, _ = _two_releases(tmp_path)
+    shallow = tmp_path / "shallow"
+    git(tmp_path, "clone", "-q", "--depth", "1", (tmp_path / "repo").as_uri(), str(shallow))
+    monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", shallow / "explorer")
+
+    with pytest.raises(ValueError, match=rf"commit {first_commit}: \S") as failure:
+        promote(first, tmp_path / "site", confirm=False)
+    assert "not in the history" not in str(failure.value)
+
+
+def test_a_missing_checkout_is_reported_as_such(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest, head = committed_sample(tmp_path / "repo")
+    site = tmp_path / "site"
+    promote(build_run(manifest, tmp_path / "runs"), site, confirm=True)
+    missing = tmp_path / "missing-checkout"
+    monkeypatch.setattr(publish, "DEFAULT_EXPLORER_DIR", missing / "explorer")
+
+    with pytest.raises(ValueError, match=f"Cannot run git in {re.escape(str(missing))}"):
+        promote(site / "releases" / head, site, confirm=False)
+
+
+def test_promotion_reads_the_repository_of_its_own_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, _ = committed_sample(tmp_path / "repo")
+    run_dir = build_run(manifest, tmp_path / "runs")
+    other = init_repo(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+
+    assert promote(run_dir, tmp_path / "site", confirm=True).published is True
 
 
 def test_rollback_bundle_validation_rejects_broken_symlinks_missing_markers_and_conflicts(
     tmp_path: Path,
 ) -> None:
-    first, second, first_commit, _ = _two_releases(tmp_path)
+    first, _, _, _ = _two_releases(tmp_path)
     site = tmp_path / "site"
 
     # Broken index.html symlink in a release-like dir must never fall back to DEFAULT_EXPLORER_DIR.
@@ -886,13 +964,14 @@ def test_rollback_bundle_validation_rejects_broken_symlinks_missing_markers_and_
     assert not site.exists()
 
     # Release bundle containing run-summary.json, hidden file, empty dir, or mismatched manifest fails.
-    for case_name, mutator in (
-        ("run-summary", lambda d: (d / "run-summary.json").write_text("{}\n", encoding="utf-8")),
-        ("releases", lambda d: (d / "releases").mkdir()),
-        ("hidden", lambda d: (d / ".DS_Store").write_text("x", encoding="utf-8")),
-        ("empty-dir", lambda d: (d / "empty-sub").mkdir()),
+    for case_name, reason, mutator in (
+        ("run-summary", "reserved entry", lambda d: (d / "run-summary.json").write_text("{}\n", encoding="utf-8")),
+        ("releases", "reserved entry", lambda d: (d / "releases").mkdir()),
+        ("hidden", "hidden entry", lambda d: (d / ".DS_Store").write_text("x", encoding="utf-8")),
+        ("empty-dir", "empty directory", lambda d: (d / "empty-sub").mkdir()),
         (
             "mismatched-manifest",
+            "does not match .bundle-manifest.json",
             lambda d: (d / ".bundle-manifest.json").write_text(
                 '{"files": ["index.html", "missing.js"]}\n', encoding="utf-8"
             ),
@@ -904,21 +983,9 @@ def test_rollback_bundle_validation_rejects_broken_symlinks_missing_markers_and_
         (bad_release / "index.html").write_bytes(b"<html>release</html>\n")
         (bad_release / ".bundle-manifest.json").write_text('{"files": ["index.html"]}\n', encoding="utf-8")
         mutator(bad_release)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=reason):
             promote(bad_release, site, confirm=True)
         assert not site.exists()
-
-    # Passing --explorer-dir with assets conflicting with a release dir fails before modifying target site.
-    v1_explorer = _write_explorer_dir(tmp_path / "v1_explorer", {"index.html": b"<html>v1</html>\n"})
-    v2_explorer = _write_explorer_dir(tmp_path / "v2_explorer", {"index.html": b"<html>v2</html>\n"})
-    promote(first, site, confirm=True, explorer_dir=v1_explorer)
-    other_site = tmp_path / "other_site"
-    promote(second, other_site, confirm=True, explorer_dir=v2_explorer)
-    before = (other_site / "comparison.json").read_bytes()
-    with pytest.raises(ValueError, match="different release bundle"):
-        promote(site / "releases" / first_commit, other_site, confirm=True, explorer_dir=v2_explorer)
-    assert (other_site / "comparison.json").read_bytes() == before
-    assert (other_site / "index.html").read_bytes() == b"<html>v2</html>\n"
 
 
 @pytest.mark.parametrize(
@@ -956,7 +1023,10 @@ def test_read_bundle_manifest_rejects_unsafe_paths_and_symlinks(
 
 
 def test_promote_rejects_symlinks_in_publish_dir(tmp_path: Path) -> None:
-    first, second, first_commit, _ = _two_releases(tmp_path)
+    v1 = {"index.html": b"<html>v1</html>\n", "old/stale.js": b"// stale\n"}
+    v2 = {"index.html": b"<html>v2</html>\n", "assets/v2.css": b"body{}\n"}
+    first, second, first_commit, _ = _two_releases(tmp_path, (v1, v2))
+    git(tmp_path / "repo", "checkout", "-q", first_commit)
 
     # Dangling comparison.json symlink in publish_dir.
     dangling_site = tmp_path / "dangling-site"
@@ -979,22 +1049,14 @@ def test_promote_rejects_symlinks_in_publish_dir(tmp_path: Path) -> None:
 
     # Symlinked prev_manifest inside releases/<prev_commit>/ and symlinked prev_commit dir.
     prev_site = tmp_path / "prev-site"
-    v1_explorer = _write_explorer_dir(
-        tmp_path / "v1_explorer",
-        {"index.html": b"<html>v1</html>\n", "old/stale.js": b"// stale\n"},
-    )
-    v2_explorer = _write_explorer_dir(
-        tmp_path / "v2_explorer",
-        {"index.html": b"<html>v2</html>\n", "assets/v2.css": b"body{}\n"},
-    )
-    promote(first, prev_site, confirm=True, explorer_dir=v1_explorer)
+    _promote_first(tmp_path, first, first_commit, prev_site)
     prev_manifest = prev_site / "releases" / first_commit / ".bundle-manifest.json"
     real_manifest = tmp_path / "real-manifest.json"
     real_manifest.write_bytes(prev_manifest.read_bytes())
     prev_manifest.unlink()
     prev_manifest.symlink_to(real_manifest)
     with pytest.raises(ValueError, match="symlink"):
-        promote(second, prev_site, confirm=True, explorer_dir=v2_explorer)
+        promote(second, prev_site, confirm=True)
     assert (prev_site / "index.html").read_bytes() == b"<html>v1</html>\n"
     prev_manifest.unlink()
     prev_manifest.write_bytes(real_manifest.read_bytes())
@@ -1005,37 +1067,31 @@ def test_promote_rejects_symlinks_in_publish_dir(tmp_path: Path) -> None:
     shutil.rmtree(prev_site / "old")
     (prev_site / "old").symlink_to(outside)
     with pytest.raises(ValueError, match="symlink"):
-        promote(second, prev_site, confirm=True, explorer_dir=v2_explorer)
+        promote(second, prev_site, confirm=True)
     assert outside_target.read_text(encoding="utf-8") == "keep me"
     (prev_site / "old").unlink()
 
     # Ancestor symlink for a new target assets/v2.css must be rejected without writing outside.
     (prev_site / "assets").symlink_to(outside)
     with pytest.raises(ValueError, match="directory|symlink"):
-        promote(second, prev_site, confirm=True, explorer_dir=v2_explorer)
+        promote(second, prev_site, confirm=True)
     assert not (outside / "v2.css").exists()
 
 
 def test_multi_file_rollback_restores_remaining_files_without_truncation_on_oserror(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first, second, _, _ = _two_releases(tmp_path)
-    v1_explorer = _write_explorer_dir(
-        tmp_path / "v1_explorer",
-        {"index.html": b"<html>v1</html>\n", "app.js": b"// v1\n", "keep.css": b"body{v:1}\n"},
-    )
-    v2_explorer = _write_explorer_dir(
-        tmp_path / "v2_explorer",
-        {
-            "index.html": b"<html>v2</html>\n",
-            "app.js": b"// v2\n",
-            "keep.css": b"body{v:2}\n",
-            "new.js": b"// new\n",
-            "sub/new.css": b"a{}\n",
-        },
-    )
+    v1 = {"index.html": b"<html>v1</html>\n", "app.js": b"// v1\n", "keep.css": b"body{v:1}\n"}
+    v2 = {
+        "index.html": b"<html>v2</html>\n",
+        "app.js": b"// v2\n",
+        "keep.css": b"body{v:2}\n",
+        "new.js": b"// new\n",
+        "sub/new.css": b"a{}\n",
+    }
+    first, second, first_commit, _ = _two_releases(tmp_path, (v1, v2))
     site = tmp_path / "site"
-    promote(first, site, confirm=True, explorer_dir=v1_explorer)
+    _promote_first(tmp_path, first, first_commit, site)
 
     real_replace = os.replace
     saw_comparison_failure = False
@@ -1052,7 +1108,7 @@ def test_multi_file_rollback_restores_remaining_files_without_truncation_on_oser
 
     monkeypatch.setattr(publish.os, "replace", failing_replace)
     with pytest.raises(OSError, match="restore failed on index"):
-        promote(second, site, confirm=True, explorer_dir=v2_explorer)
+        promote(second, site, confirm=True)
 
     # New files and empty subdir removed; other overwritten files restored; failed file not truncated.
     assert not (site / "new.js").exists()
